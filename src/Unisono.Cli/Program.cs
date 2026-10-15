@@ -10,7 +10,7 @@ using File = Google.Apis.Drive.v3.Data.File;
 //   unisono box app <client id> | login | accounts | ls [path] | logout <login>   Box: your app, sign-in, browsing
 //   unisono sync [-v]                               run one sync cycle for every pair
 //   unisono run [-v]                                keep syncing: watch the local folders, poll the remote side
-//   unisono ls [drive/path] | pull <drive/path> <localDir> | changes <token>   Drive helpers
+//   unisono ls [drive/path] | pull <drive/path> <localDir> | changes <token> | drive-info <fileId>   Drive helpers
 //   unisono config | version
 //   unisono groups [create <name> <hub> <member>... | members <name> <member>... | hub <name> <hub> | join <hub> | remove <name> [--everywhere]]
 
@@ -301,6 +301,15 @@ try
             foreach (var c in changes)
                 Console.WriteLine($"{(c.Removed == true ? "removed" : c.File?.Trashed == true ? "trashed" : "changed"),-8} {c.FileId}  {c.File?.Name}  parents=[{string.Join(",", c.File?.Parents ?? new List<string>())}]  {c.File?.ModifiedTimeDateTimeOffset:HH:mm:ss}");
             Console.WriteLine($"{changes.Count} change(s); new start token {newToken}");
+            return 0;
+        }
+
+        case "drive-info":
+        {
+            // Diagnostic: all metadata and the revisions of one Drive file, by id (see 'ls').
+            if (args.Length < 2) { Usage(); return 2; }
+            var drive = await DriveClient.ConnectAsync(ct, quiet: true);
+            Console.WriteLine(await drive.DescribeAsync(args[1], ct));
             return 0;
         }
 
@@ -637,7 +646,7 @@ static void Usage()
     Console.WriteLine("  UnisonoCli init ... --on-demand      files on demand: online-only placeholders, downloaded when opened or kept");
     Console.WriteLine("  UnisonoCli ondemand-off              end files on demand for all pairs (keeps what is local, unregisters)");
     Console.WriteLine("  UnisonoCli sync [-v] [--dry-run] [--allow-deletes]   |   UnisonoCli run [-v]   |   UnisonoCli config   |   UnisonoCli version");
-    Console.WriteLine("  UnisonoCli ls [drive/path]   |   UnisonoCli pull <drive/path> <localDir>   |   UnisonoCli changes <token>");
+    Console.WriteLine("  UnisonoCli ls [drive/path]   |   UnisonoCli pull <drive/path> <localDir>   |   UnisonoCli changes <token>   |   UnisonoCli drive-info <fileId>");
     Console.WriteLine("  UnisonoCli box app <client id>       store your Box app (the secret is asked for)   |   box login   |   box accounts");
     Console.WriteLine("  UnisonoCli box ls [path] [login]     |   box logout <login>   |   init <box/path> <localDir> --box [login] [--create]");
     Console.WriteLine("  UnisonoCli groups                    sync groups, and groups found in synced folders that this computer can join");

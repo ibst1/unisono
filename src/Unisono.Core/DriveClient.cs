@@ -541,6 +541,19 @@ public sealed class DriveClient
         return await req.ExecuteAsync(ct);
     }
 
+    /// <summary>Diagnostic: every field of one file (trashed or not) and its revisions, as JSON.</summary>
+    public async Task<string> DescribeAsync(string fileId, CancellationToken ct)
+    {
+        var get = _service.Files.Get(fileId);
+        get.Fields = "*";
+        var file = await get.ExecuteAsync(ct);
+        var revs = _service.Revisions.List(fileId);
+        revs.Fields = "*";
+        var revisions = await revs.ExecuteAsync(ct);
+        return System.Text.Json.JsonSerializer.Serialize(new { file, revisions = revisions.Revisions },
+            new System.Text.Json.JsonSerializerOptions { WriteIndented = true, DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
+    }
+
     /// <summary>Never a permanent delete: the item goes to the Drive trash, where it can be restored for 30 days.</summary>
     public async Task TrashAsync(string fileId, CancellationToken ct)
     {
