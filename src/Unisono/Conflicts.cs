@@ -29,6 +29,7 @@ static class Conflicts
                 var original = Path.Combine(Path.GetDirectoryName(file)!, m.Groups["stem"].Value + m.Groups["ext"].Value);
                 var info = new FileInfo(file);
                 var orig = new FileInfo(original);
+                if (!orig.Exists) continue; // archived elsewhere or the original deleted: nothing left to decide (ConflictCopy.OriginalOf)
                 var rel = Rel(root, file);
                 var isText = TextMerge.Eligible(file) && info.Length <= TextMerge.MaxBytes && (!orig.Exists || orig.Length <= TextMerge.MaxBytes);
                 found.Add(new Copy(pair.Id, pair.Name, rel, Rel(root, original), m.Groups["kind"].Value.ToLowerInvariant(),

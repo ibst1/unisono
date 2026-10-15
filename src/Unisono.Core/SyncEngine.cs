@@ -166,7 +166,8 @@ public sealed partial class SyncEngine
 
     /// <summary>The synced files' state and the last remote tree, copied for the content check. Call between cycles.</summary>
     /// <summary>How many conflict copies (and kept-aside Word edits) the pair holds, as of the last cycle.</summary>
-    public int ConflictCopyCount => _state.Entries.Values.Count(e => e.Kind == EntryKind.File && ConflictCopy.IsCopy(e.Path));
+    public int ConflictCopyCount => _state.Entries.Values.Count(e => e.Kind == EntryKind.File &&
+        ConflictCopy.OriginalOf(e.Path) is { } original && _state.Entries.ContainsKey(original));
 
     /// <summary>The local files that are exports of Google documents (their edits go back into the document). Call between cycles.</summary>
     public HashSet<string> ExportedFiles() =>

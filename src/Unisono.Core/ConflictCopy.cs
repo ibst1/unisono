@@ -13,4 +13,15 @@ public static class ConflictCopy
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static bool IsCopy(string rel) => Name.IsMatch(PathUtil.NameOf(rel));
+
+    /// <summary>
+    /// The original a copy belongs beside, or null when the name is not a copy's. A copy counts as waiting for a
+    /// decision only while its original is there: one moved elsewhere (an archive or backup folder keeps its name) or
+    /// left alone after the original was deleted has been dealt with.
+    /// </summary>
+    public static string? OriginalOf(string rel)
+    {
+        var m = Name.Match(PathUtil.NameOf(rel));
+        return m.Success ? PathUtil.Join(PathUtil.ParentOf(rel), m.Groups["stem"].Value + m.Groups["ext"].Value) : null;
+    }
 }
