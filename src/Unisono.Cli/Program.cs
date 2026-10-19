@@ -12,6 +12,7 @@ using File = Google.Apis.Drive.v3.Data.File;
 //   unisono run [-v]                                keep syncing: watch the local folders, poll the remote side
 //   unisono ls [drive/path] | pull <drive/path> <localDir> | changes <token> | drive-info <fileId>   Drive helpers
 //   unisono config | version
+//   unisono frequent-kind <relative/path>...         how a file's frequent changes are judged (Edited = never asked)
 //   unisono groups [create <name> <hub> <member>... | members <name> <member>... | hub <name> <hub> | join <hub> | remove <name> [--everywhere]]
 
 var asm = Assembly.GetExecutingAssembly();
@@ -46,6 +47,10 @@ try
             config.Save();
             return 0;
         }
+        case "frequent-kind":
+            foreach (var rel in args.Skip(1)) Console.WriteLine($"{SyncEngine.FrequentKind(rel),-8} {rel}");
+            return 0;
+
         case "version":
             Console.WriteLine($"Unisono {version}{(buildTime != null ? $" ({buildTime})" : "")}");
             Console.WriteLine($"data: {AppPaths.DataDir}");

@@ -1,12 +1,17 @@
 namespace Unisono;
 
-// Files whose changes are transferred again and again are often better ignored - but only if a program writes them for
-// itself (logs, status, caches, databases). A document being written or code being programmed changes as often, and
-// must simply keep syncing. So what counts is the kind of file, by type, name and how its content changes:
-//   edited by people (documents, notes, source code)       never asked about
-//   written by programs (logs, state, caches, databases,   asked after MachineTransfers changes within FrequentWindow
-//     or a file that only ever grows at its end)
-//   anything else (data exports, unknown types)            asked after OtherTransfers changes within FrequentWindow
+// Files whose changes are transferred again and again are often better ignored - but only if a program keeps them for
+// itself on one computer (logs, caches, locks, databases, an editor's session). A document being written or code being
+// programmed changes as often, and must simply keep syncing - and so must the data and settings files programs share
+// through the sync (.json, .ini, .xml, .csv, .txt: a status file another computer or the cloud reads is exactly what a
+// sync is for). So what counts is the kind of file, by type, name and how its content changes:
+//   edited by people (documents, notes, source code), and   never asked about
+//     data and settings files (unless named like a session
+//     or cache file, or only ever growing at the end)
+//   kept by programs for themselves (logs, caches, locks,   asked after MachineTransfers changes within FrequentWindow
+//     databases, session state, or a file that only ever
+//     grows at its end)
+//   anything else (unknown types)                           asked after OtherTransfers changes within FrequentWindow
 // Asked once per file and run of the app; FrequentOk files never.
 public sealed partial class SyncEngine
 {
@@ -36,12 +41,25 @@ public sealed partial class SyncEngine
         ".temp", ".etl", ".dmp", ".trace",
     };
 
-    // Words in a file or folder name that mark what a program keeps for itself.
+    // Data and settings: shared between programs and computers through the sync, so they keep syncing.
+    private static readonly HashSet<string> DataTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".json", ".jsonc", ".json5", ".ini", ".cfg", ".conf", ".config", ".xml", ".csv", ".tsv", ".txt", ".properties",
+        ".plist", ".reg", ".env",
+    };
+
+    // Words in a file name that mark what a program keeps for itself.
     private static readonly string[] MachineWords =
     {
         "log", "logs", "status", "state", "session", "workspace", "cache", "lock", "heartbeat", "history", "recent", "usage",
         "telemetry", "journal", "progress", "pid",
     };
+
+    // ... and the few of them that do so for a data or settings file (an editor's session, a cache, a lock, a log).
+    private static readonly string[] DataMachineWords = { "log", "logs", "session", "workspace", "cache", "lock", "telemetry", "pid" };
+
+    // Folders whose files are a program's leftovers whatever they are called (logs/today.txt, cache/index.json).
+    private static readonly string[] MachineFolders = { "log", "logs", "cache", "caches", "tmp", "temp" };
 
     private readonly Dictionary<string, List<DateTime>> _changeTimes = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _frequentReported = new(StringComparer.OrdinalIgnoreCase);
@@ -71,17 +89,25 @@ public sealed partial class SyncEngine
         _log.Warn($"[{_pair.Name}] '{rel}' changes very often ({why}); it is probably better ignored");
     }
 
+    /// <summary>How a file's frequent changes are judged: "Edited" (never asked), "Machine" or "Other" (asked after
+    /// FrequentTransfers or OtherFrequentTransfers changes within FrequentWindow). For the CLI's frequent-kind.</summary>
+    public static string FrequentKind(string rel, int appends = 0) => KindOf(rel.Replace('\\', '/').TrimStart('/'), appends).ToString();
+
     private static ChangeKind KindOf(string rel, int appends)
     {
         var name = PathUtil.NameOf(rel);
         var ext = Path.GetExtension(name);
         if (MachineTypes.Contains(ext) || System.Text.RegularExpressions.Regex.IsMatch(name, @"\.log\.\d+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
             return ChangeKind.Machine;
-        // Word for word, so "catalog.md" or "dialogue.docx" do not count; folders too (logs/today.txt, .obsidian/workspace.json).
-        var words = System.Text.RegularExpressions.Regex.Split(rel.ToLowerInvariant(), "[^a-z0-9]+");
-        if (words.Any(w => MachineWords.Contains(w)) && !EditedTypes.Contains(ext)) return ChangeKind.Machine;
         if (EditedTypes.Contains(ext)) return ChangeKind.Edited;
-        if (appends >= 3) return ChangeKind.Machine;
+        // Word for word, so "catalog.json" or "dialogue.txt" do not count. Only the file's own name, and of the folders
+        // only the plain leftovers ones: a "status" or "state" folder holds what programs share as often as not.
+        static string[] Words(string s) => System.Text.RegularExpressions.Regex.Split(s.ToLowerInvariant(), "[^a-z0-9]+");
+        var nameWords = Words(Path.GetFileNameWithoutExtension(name));
+        var inLeftovers = PathUtil.ParentOf(rel).Split('/').Any(f => MachineFolders.Contains(f.ToLowerInvariant()));
+        if (DataTypes.Contains(ext))
+            return appends >= 3 || inLeftovers || nameWords.Any(w => DataMachineWords.Contains(w)) ? ChangeKind.Machine : ChangeKind.Edited;
+        if (inLeftovers || nameWords.Any(w => MachineWords.Contains(w)) || appends >= 3) return ChangeKind.Machine;
         return ChangeKind.Other;
     }
 
