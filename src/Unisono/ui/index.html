@@ -957,17 +957,11 @@ function removeGroup(g) {
 $("#groupRemove").onclick = () => removeGroup(groupEditing);
 
 const sugSize = n => n >= 1073741824 ? (n / 1073741824).toFixed(1) + " GB" : n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
-const SUGKIND = { build: "build output", gitignore: "files a .gitignore leaves out", junk: "temporary files", churn: "files created and deleted in bulk" };
+// Rebuildable and temporary files are left out on their own; what is left is optional, so it is a quiet line, not a warning.
 function sugNote(p) {
   const groups = p.suggestions || []; if (!groups.length) return "";
-  const all = groups.flatMap(g => g.patterns), pats = all.filter(x => x.recommended);
-  const kinds = [...new Set(groups.filter(g => g.patterns.some(x => x.recommended)).map(g => SUGKIND[g.kind.split(":")[0]]))].join(", ");
-  const others = all.length - pats.length;
-  const text = pats.length
-    ? `Unisono suggests leaving ${pats.reduce((a, x) => a + x.files, 0)} files (${sugSize(pats.reduce((a, x) => a + x.bytes, 0))}) out of syncing: ${esc(kinds)}.`
-      + (others ? ` Review also shows ${others} other possible exclusion${others > 1 ? "s" : ""} that you decide on.` : "")
-    : `Unisono found ${others} possible exclusion${others > 1 ? "s" : ""} from syncing, none it is sure about (e.g. settings or programs that a .gitignore lists). Review to choose, or keep syncing them.`;
-  return `<div class="note warn inline" style="margin-bottom:0"><span class="grow">${text}</span>
+  const n = groups.flatMap(g => g.patterns).length;
+  return `<div class="note inline muted small" style="margin-bottom:0"><span class="grow">${n} possible exclusion${n > 1 ? "s" : ""} from syncing (e.g. log files, or settings a .gitignore lists), if you want to look. Nothing needs doing.</span>
     <button class="btn" data-sugpair="${esc(p.id)}">Review</button></div>`;
 }
 function suggestDialog(p) {

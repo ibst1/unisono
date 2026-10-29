@@ -54,9 +54,6 @@ public sealed class SyncState
     /// <summary>Encrypted pairs: the small vault files already read (directory ids, long names), by remote id + date + size.</summary>
     public Dictionary<string, string> VaultFiles { get; set; } = new();
 
-    /// <summary>Ignore patterns already suggested with a tray notice (see <see cref="IgnoreAdvisor"/>), so each is told once.</summary>
-    public List<string> SuggestNotified { get; set; } = new();
-
     /// <summary>Running program files moved aside for their new versions (full paths), deleted once free.</summary>
     public List<string> Parked { get; set; } = new();
 

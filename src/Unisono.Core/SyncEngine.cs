@@ -272,7 +272,7 @@ public sealed partial class SyncEngine
         Duplicates = _store.Duplicates.Where(d => remote.ContainsKey(d.Rel)).ToList();
         var local = Visible(Without(localAll, IsInVersions), i => i.IsDir, ignore);
         CheckMassDeletion(remote, local);
-        Advise(local, stats);
+        Advise(local);
         try
         {
             // Renames and moves first, so they are carried over as such instead of as a delete plus an upload.

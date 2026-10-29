@@ -1,7 +1,7 @@
 namespace Unisono;
 
 // Suggestions of what to ignore (see IgnoreAdvisor): worked out on local scans, at most every SuggestInterval unless
-// asked for afresh, and told once per pattern (the tray) with the pair's card showing them until the user chooses.
+// asked for afresh. What Unisono is sure of is left out on its own; the rest waits quietly on the pair's card.
 public sealed partial class SyncEngine
 {
     public static readonly TimeSpan SuggestInterval = TimeSpan.FromMinutes(15);
@@ -15,27 +15,29 @@ public sealed partial class SyncEngine
     /// <summary>Work the suggestions out again on the next local scan, whatever the interval says.</summary>
     public void SuggestAgain() => _lastSuggestUtc = DateTime.MinValue;
 
-    private void Advise(Dictionary<string, LocalItem> local, CycleStats stats)
+    private void Advise(Dictionary<string, LocalItem> local)
     {
         if (DryRun) return;
-        _advisor.Observe(local);
         if (DateTime.UtcNow - _lastSuggestUtc < SuggestInterval) return;
         _lastSuggestUtc = DateTime.UtcNow;
         List<IgnoreSuggestion> found;
         try { found = _advisor.Suggest(_root, local, _pair.SuggestOk, _log); }
         catch (Exception ex) { _log.Warn($"[{_pair.Name}] could not work out what to suggest ignoring: {Log.Text(ex)}"); return; }
+        // Asking every quarter of an hour about build output and caches was a chore (2026-10-29): what is ticked in
+        // advance goes into .unisonoignore without asking, except log files, which may be an instrument's record.
+        var sure = found.SelectMany(s => s.Patterns).Where(p => p.Recommended && !IgnoreAdvisor.AskFirst(p.Pattern)).Select(p => p.Pattern).ToList();
+        if (sure.Count > 0)
+        {
+            try
+            {
+                var added = IgnoreFile.AddPatterns(_root, sure, $"left out by Unisono {DateTime.Now:yyyy-MM-dd} (rebuildable or temporary)");
+                if (added.Count > 0) _log.Info($"[{_pair.Name}] now ignored (rebuildable or temporary): {string.Join(", ", added)}");
+                found = found.Select(s => s with { Patterns = s.Patterns.Where(p => !sure.Contains(p.Pattern)).ToList() })
+                    .Where(s => s.Patterns.Count > 0).ToList();
+            }
+            catch (Exception ex) { _log.Warn($"[{_pair.Name}] could not add to {IgnoreRules.FileName}: {Log.Text(ex)}"); }
+        }
         Suggestions = found;
         SuggestionsVersion++;
-        // Told once per pattern, and only for those ticked in advance or seen churning: the rest wait quietly on the pair's card.
-        var fresh = found.SelectMany(s => s.Patterns.Where(p => p.Recommended || s.Kind == "churn"))
-            .Where(p => !_state.SuggestNotified.Contains(p.Pattern, StringComparer.OrdinalIgnoreCase)).ToList();
-        if (fresh.Count == 0) return;
-        _state.SuggestNotified.AddRange(fresh.Select(p => p.Pattern));
-        var kinds = found.Where(s => s.Patterns.Any(fresh.Contains)).Select(s => s.Kind.Split(':')[0] switch
-        {
-            "build" => "build output", "gitignore" => "files a .gitignore leaves out", "junk" => "temporary files", _ => "files created and deleted in bulk",
-        }).Distinct();
-        stats.Notices.Add($"Some items in {_pair.Name} probably need not sync ({string.Join(", ", kinds)}). Open Unisono to choose.");
-        _log.Info($"[{_pair.Name}] suggests ignoring: {string.Join(", ", fresh.Select(p => p.Pattern))}");
     }
 }
