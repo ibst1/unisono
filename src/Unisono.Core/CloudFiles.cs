@@ -302,9 +302,26 @@ public static class CloudFiles
         if (readOnly) File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
         try
         {
-            // A protected handle with an oplock: opening this way never downloads a placeholder's content.
+            // Write access through CfOpenFileWithOplock downloads an online-only file in full (after every remote move,
+            // 2026-10-29: 5,000 files, a full disk). WRITE_DAC is enough for in-sync and pin states and never reads data.
+            if (write && (attrs & FileAttributes.Directory) == 0 && IsDehydrated(attrs))
+            {
+                using var dac = CreateFileW(path, 0x40000 /* WRITE_DAC */, 7 /* share all */, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0x02000000 /* BACKUP_SEMANTICS */, IntPtr.Zero);
+                if (dac.IsInvalid) throw new IOException($"{Path.GetFileName(path)}: cannot open ({Marshal.GetLastWin32Error()})");
+                Check(op(dac.DangerousGetHandle()), path);
+                return;
+            }
+            // A protected handle with an oplock: opening this way for reading never downloads a placeholder's content.
             Check(CfOpenFileWithOplock(path, write ? 0x2 /* WRITE_ACCESS */ : 0, out var ph), path);
-            try { Check(op(CfGetWin32HandleFromProtectedHandle(ph)), path); }
+            try
+            {
+                // Another process opening the file breaks the oplock, and Windows then closes the inner handle on its own
+                // thread. Using it without a reference raced with that and crashed the process inside cldapi.dll.
+                if (CfReferenceProtectedHandle(ph) == 0)
+                    throw new IOException($"{Path.GetFileName(path)}: in use by another process (oplock broken)", unchecked((int)0x80070020));
+                try { Check(op(CfGetWin32HandleFromProtectedHandle(ph)), path); }
+                finally { CfReleaseProtectedHandle(ph); }
+            }
             finally { CfCloseHandle(ph); }
         }
         finally
@@ -343,7 +360,11 @@ public static class CloudFiles
     [DllImport("ntdll.dll")] private static extern sbyte RtlSetProcessPlaceholderCompatibilityMode(sbyte mode);
     [DllImport("cldapi.dll", CharSet = CharSet.Unicode)]
     private static extern unsafe int CfCreatePlaceholders(string baseDir, PlaceholderCreateInfo* items, uint count, int flags, out uint processed);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("cldapi.dll", CharSet = CharSet.Unicode)] private static extern int CfOpenFileWithOplock(string path, int flags, out IntPtr protectedHandle);
+    [DllImport("cldapi.dll")] private static extern byte CfReferenceProtectedHandle(IntPtr protectedHandle);
+    [DllImport("cldapi.dll")] private static extern void CfReleaseProtectedHandle(IntPtr protectedHandle);
     [DllImport("cldapi.dll")] private static extern IntPtr CfGetWin32HandleFromProtectedHandle(IntPtr protectedHandle);
     [DllImport("cldapi.dll")] private static extern void CfCloseHandle(IntPtr handle);
     [DllImport("cldapi.dll")] private static extern int CfConvertToPlaceholder(IntPtr h, IntPtr identity, uint identityLength, int flags, IntPtr usn, IntPtr overlapped);

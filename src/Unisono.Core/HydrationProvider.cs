@@ -40,7 +40,7 @@ public sealed class HydrationProvider : IDisposable
         var table = stackalloc CallbackRegistration[2];
         table[0] = new CallbackRegistration { Type = 0 /* FETCH_DATA */, Callback = (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, IntPtr, void>)&OnFetchData };
         table[1] = new CallbackRegistration { Type = unchecked((int)0xffffffff), Callback = IntPtr.Zero };
-        var hr = CfConnectSyncRoot(root, table, IntPtr.Zero, 0x4 /* REQUIRE_FULL_FILE_PATH */, out p._key);
+        var hr = CfConnectSyncRoot(root, table, IntPtr.Zero, 0x4 /* REQUIRE_FULL_FILE_PATH */ | 0x2 /* REQUIRE_PROCESS_INFO */, out p._key);
         if (hr < 0) throw new IOException($"cannot serve online-only files in {root}: {Marshal.GetExceptionForHR(hr)?.Message}", hr);
         Connections[p._key] = p;
         return p;
@@ -57,7 +57,7 @@ public sealed class HydrationProvider : IDisposable
         }
     }
 
-    private sealed record Request(long ConnectionKey, long TransferKey, long RequestKey, string Path, string Identity, long FileSize, long Offset, long Length);
+    private sealed record Request(long ConnectionKey, long TransferKey, long RequestKey, string Path, string Identity, long FileSize, long Offset, long Length, string Process);
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static unsafe void OnFetchData(IntPtr info, IntPtr parameters)
@@ -74,10 +74,18 @@ public sealed class HydrationProvider : IDisposable
                 key, *(long*)(ci + 112), *(long*)(ci + 144),
                 Marshal.PtrToStringUni(*(IntPtr*)(ci + 104)) ?? "",
                 idPtr == IntPtr.Zero || idLen == 0 ? "" : new string((char*)idPtr, 0, (int)idLen / 2),
-                *(long*)(ci + 80), *(long*)(pp + 16), *(long*)(pp + 24));
+                *(long*)(ci + 80), *(long*)(pp + 16), *(long*)(pp + 24), ProcessOf(*(IntPtr*)(ci + 136)));
             _ = Task.Run(() => provider.ServeAsync(req));
         }
         catch { /* never let an exception cross into Windows */ }
+    }
+
+    // CF_PROCESS_INFO: which program opened the placeholder (ProcessId at +4, ImagePath at +8), for the log.
+    private static unsafe string ProcessOf(IntPtr pi)
+    {
+        if (pi == IntPtr.Zero) return "unknown process";
+        var image = Marshal.PtrToStringUni(*(IntPtr*)((byte*)pi + 8));
+        return $"{(string.IsNullOrEmpty(image) ? "?" : System.IO.Path.GetFileName(image))} pid {*(uint*)((byte*)pi + 4)}";
     }
 
     private async Task ServeAsync(Request r)
@@ -101,7 +109,7 @@ public sealed class HydrationProvider : IDisposable
                 offset += n;
             }
             if (r.FileSize == 0) Transfer(r, buf, 0, 0, 0);
-            _log.Info($"[{_name}] downloaded on open: {rel} ({r.FileSize:N0} bytes)");
+            _log.Info($"[{_name}] downloaded on open: {rel} ({r.FileSize:N0} bytes, by {r.Process})");
         }
         catch (Exception ex)
         {
