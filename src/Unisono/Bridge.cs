@@ -200,10 +200,10 @@ sealed class Bridge : IAsyncDisposable
                 _host.SyncNow();
                 return null;
             }
-            case "vault.restoreFiles": return await RestoreVaultFilesAsync(FindPair(Str(p, "id")));
+            case "vault.restoreFiles": return await RestoreVaultFilesAsync(WritesRemote(FindPair(Str(p, "id")), "Putting back the vault files"));
             case "vault.recover":
             {
-                var pair = FindPair(Str(p, "id"));
+                var pair = WritesRemote(FindPair(Str(p, "id")), "Recovering with the recovery key");
                 using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
                 await SetUpVaultAsync(pair, Str(p, "passphrase"), false, Str(p, "recoveryKey"), cts.Token);
                 Config.Save();
@@ -1054,6 +1054,16 @@ sealed class Bridge : IAsyncDisposable
         var decrypting = turningOff && remoteIsVault;
         if (decrypting && CryptomatorVault.LoadKey(original!.VaultId) == null)
             throw new InvalidOperationException("This computer does not have the vault's key, so it cannot decrypt it. Enter the passphrase first (Edit, with Encrypt ticked), then untick.");
+        // Download only changes nothing over there: an existing vault is read (decrypted here), never made or undone.
+        if (pair.Direction == SyncDirection.DownloadOnly)
+        {
+            if (encrypt && !remoteIsVault)
+                throw new InvalidOperationException("A download-only pair cannot encrypt the other side: it never writes there. It can decrypt an existing Cryptomator vault here; for a new vault choose Two-way or Upload only.");
+            if (decrypting)
+                throw new InvalidOperationException("A download-only pair cannot decrypt the vault on the other side: it never writes there. Keep Encrypt ticked (files are decrypted here), or choose Two-way to decrypt the vault in place.");
+            if (encrypt && !string.IsNullOrEmpty(recoveryKey))
+                throw new InvalidOperationException("Recovering with the recovery key writes a new masterkey.cryptomator on the other side, which a download-only pair never does. Choose Two-way for that.");
+        }
 
         if (!confirmed)
         {
@@ -1141,6 +1151,11 @@ sealed class Bridge : IAsyncDisposable
     }
 
     private static List<string> Locked(List<string> list) { lock (list) return list.ToList(); }
+
+    /// <summary>The pair, unless it only downloads: then what writes on the other side is refused.</summary>
+    private static SyncPair WritesRemote(SyncPair pair, string what) =>
+        pair.Direction != SyncDirection.DownloadOnly ? pair
+            : throw new InvalidOperationException($"{what} writes on the other side, which a download-only pair never does. Choose Two-way for that.");
 
     /// <summary>The pair's ignore suggestions still open: without those the user has answered since they were worked out.</summary>
     private static object Suggestions(SyncPair p, PairStatus? st)

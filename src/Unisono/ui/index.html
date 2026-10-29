@@ -344,7 +344,7 @@ textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
     <div class="help">One-way pairs apply the source side's changes, deletions included, and never undo anything done on the other side.
       A backup keeps what it replaces or deletes over there in the folder <span class="mono">.unisono-versions</span>, pruned by the version settings (Settings); restore from Versions.</div></div>  <div class="field" id="pairCryptRow"><label>Encryption</label>
     <div>
-      <label class="check"><input type="checkbox" id="pairEncrypt"> Encrypt on the other side (a Cryptomator vault): names and content, before they leave this computer</label>
+      <label class="check"><input type="checkbox" id="pairEncrypt"> <span id="pairEncryptText">Encrypt on the other side (a Cryptomator vault): names and content, before they leave this computer</span></label>
       <div class="inline" id="pairRecoveryShow" hidden style="margin-top:6px; flex-wrap:wrap; gap:6px">
         <button class="btn" id="pairShowRecovery" title="The vault's keys written out, to keep safe">Show recovery key...</button>
         <button class="btn" id="pairPutBack" title="Upload this computer's copies of vault.cryptomator and masterkey.cryptomator">Put back vault files</button>
@@ -355,7 +355,7 @@ textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
       <div id="pairCryptFields" hidden style="margin-top:6px">
         <div class="inline"><input type="password" id="pairPass" class="grow" placeholder="passphrase" autocomplete="new-password">
           <input type="password" id="pairPass2" class="grow" placeholder="the same again" autocomplete="new-password"></div>
-        <label class="check small" style="margin-top:6px"><input type="checkbox" id="pairUseRecovery"> I have the vault's recovery key instead of its passphrase</label>
+        <label class="check small" style="margin-top:6px" id="pairUseRecoveryRow"><input type="checkbox" id="pairUseRecovery"> I have the vault's recovery key instead of its passphrase</label>
         <textarea id="pairRecovery" rows="3" hidden placeholder="the recovery key (groups of four characters)" style="margin-top:6px"></textarea>
         <div class="help" id="pairPassHint" style="color:var(--amber)" hidden>Short passphrases are easy to guess for anyone who gets hold of the vault files; a few random words are both safer and easy to remember.</div>
         <div class="help" id="pairCryptHelp"></div></div></div></div>
@@ -1136,7 +1136,7 @@ function pairDialog(p) {
   syncOnDemand();
   checkOnDemandPlace();
   $("#pairIgnore").value = ""; delete $("#pairIgnore").dataset.dirty;
-  $("#pairEncrypt").checked = !!(p && p.encrypted); $("#pairEncrypt").disabled = !!(p && p.converting); // not while a conversion runs
+  $("#pairEncrypt").checked = !!(p && p.encrypted); // syncCrypt disables it while a conversion runs
   $("#pairPass").value = ""; $("#pairPass2").value = ""; $("#pairUseRecovery").checked = false; $("#pairRecovery").value = ""; $("#pairPassHint").hidden = true;
   syncCrypt();
   frequentOk = p ? [...(p.frequentOk || [])] : []; renderFrequentOk();
@@ -1149,7 +1149,16 @@ function pairDialog(p) {
 }
 $("#btnAddPair").onclick = () => pairDialog();
 // Encryption: chosen for a new pair (passphrase twice); an encrypted pair whose key this computer lacks asks for it once.
+// Download only never writes over there: it can decrypt an existing vault here, but not make one or undo it.
 function syncCrypt() {
+  const down = $("#pairDirection").value === "DownloadOnly";
+  if (down && editing && editing.encrypted) $("#pairEncrypt").checked = true;
+  $("#pairEncrypt").disabled = !!(editing && editing.converting) || (down && !!(editing && editing.encrypted));
+  if (down) $("#pairUseRecovery").checked = false;
+  $("#pairUseRecoveryRow").hidden = down;
+  $("#pairEncryptText").textContent = down
+    ? "Decrypt here: the other side is an existing Cryptomator vault (a download-only pair cannot encrypt or decrypt it over there)"
+    : "Encrypt on the other side (a Cryptomator vault): names and content, before they leave this computer";
   const on = $("#pairEncrypt").checked, needKey = editing && editing.encrypted && !editing.keyHere;
   const turningOn = editing && !editing.encrypted && on;
   const recovery = $("#pairUseRecovery").checked;
@@ -1160,9 +1169,14 @@ function syncCrypt() {
   const turningOff = editing && editing.encrypted && !on;
   $("#pairDecryptNote").hidden = !turningOff;
   $("#pairRecoveryShow").hidden = !(editing && editing.encrypted) || turningOff;
-  $("#pairShowRecovery").hidden = $("#pairPutBack").hidden = !(editing && editing.keyHere);
+  $("#pairShowRecovery").hidden = !(editing && editing.keyHere);
+  $("#pairPutBack").hidden = !(editing && editing.keyHere) || down;
+  $("#pairRecover").hidden = down;
   $("#pairCryptHelp").innerHTML = needKey
     ? "This computer does not have the passphrase yet. Enter it once; it is then kept for your Windows user on this computer."
+    : down && on
+    ? "The other side must already be a <b>Cryptomator vault</b> (made by another computer or the Cryptomator app). Enter its passphrase: files are decrypted " +
+      "as they come here, and nothing is written over there. To make a new vault or decrypt one in place, choose Two-way."
     : turningOn
     ? "The remote folder becomes a <b>Cryptomator vault</b> (or, if it already is one, it is joined with its passphrase). Files already there are converted: " +
       "encrypted into the vault in the background, and the unencrypted originals then go to the trash on the other side, where copies stay until it is emptied. " +
@@ -1173,6 +1187,7 @@ function syncCrypt() {
   $("#pairDocsRow").hidden = on || pairKind === "Folder";
 }
 $("#pairEncrypt").onchange = syncCrypt;
+$("#pairDirection").addEventListener("change", syncCrypt);
 $("#pairUseRecovery").onchange = syncCrypt;
 $("#pairPutBack").onclick = async () => {
   if (!await confirmBox("Put back vault files", ["Upload this computer's copies of vault.cryptomator and masterkey.cryptomator to the other side, replacing what is there? " +

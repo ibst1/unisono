@@ -187,6 +187,12 @@ public sealed class CryptomatorStore : IRemoteStore
 
         async Task PutAsync(string name, string text, RemoteNode? existing, string why)
         {
+            // Download only never writes over there, the vault's own files included.
+            if (_pair.Direction == SyncDirection.DownloadOnly)
+            {
+                _log.Warn($"[{_pairName}] {name} {why} on the other side; not put back, since this pair only downloads");
+                return;
+            }
             var tmp = TempFile();
             try
             {
