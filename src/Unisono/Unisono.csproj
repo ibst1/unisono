@@ -13,7 +13,10 @@
     <RootNamespace>Unisono.App</RootNamespace>
     <AssemblyName>Unisono</AssemblyName>
     <Version>0.2.0</Version>
-    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+    <!-- Per monitor, not SystemAware: a system-aware process keeps the scale the main screen had when it started, and
+         WebView2's processes, started later (each time the window opens), take the scale of that moment. When the two
+         differ (started before the dock's screens came up), the page loads but is never drawn: an empty window. -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>unisono.ico</ApplicationIcon>
     <InvariantGlobalization>true</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
