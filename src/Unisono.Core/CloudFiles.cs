@@ -240,14 +240,14 @@ public static class CloudFiles
             return CfUpdatePlaceholder(h, &meta, id, (uint)(identity.Length * 2), IntPtr.Zero, 0, 0x4 | 0x2, IntPtr.Zero, IntPtr.Zero);
         }
         finally { Marshal.FreeHGlobal(id); }
-    });
+    }, exclusive: true);
 
     public static void MarkInSync(string fullPath) =>
         WithHandle(fullPath, write: true, h => CfSetInSyncState(h, 1 /* IN_SYNC */, 0, IntPtr.Zero));
 
     /// <summary>Frees the space a synced file takes; it stays visible and comes back when opened.</summary>
     public static void Dehydrate(string fullPath) =>
-        WithHandle(fullPath, write: true, h => CfDehydratePlaceholder(h, 0, -1, 0, IntPtr.Zero));
+        WithHandle(fullPath, write: true, h => CfDehydratePlaceholder(h, 0, -1, 0, IntPtr.Zero), exclusive: true); // nobody may write while the content goes
 
     /// <summary>0 unspecified, 1 pinned ("Always keep on this device"), 2 unpinned ("Free up space").</summary>
     public static void SetPinState(string fullPath, int state) =>
@@ -294,39 +294,47 @@ public static class CloudFiles
         return result;
     }
 
-    private static void WithHandle(string path, bool write, Func<IntPtr, int> op)
+    private static void WithHandle(string path, bool write, Func<IntPtr, int> op, bool exclusive = false)
     {
         // Write access is refused on a read-only file (Google Docs exports are kept read-only): lift it meanwhile.
         var attrs = File.GetAttributes(path);
-        var readOnly = write && (attrs & FileAttributes.ReadOnly) != 0 && (attrs & FileAttributes.Directory) == 0;
+        var isDir = (attrs & FileAttributes.Directory) != 0;
+        var readOnly = write && (attrs & FileAttributes.ReadOnly) != 0 && !isDir;
         if (readOnly) File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
         try
         {
-            // Write access through CfOpenFileWithOplock downloads an online-only file in full (after every remote move,
-            // 2026-10-29: 5,000 files, a full disk). WRITE_DAC is enough for in-sync and pin states and never reads data.
-            if (write && (attrs & FileAttributes.Directory) == 0 && IsDehydrated(attrs))
-            {
-                using var dac = CreateFileW(path, 0x40000 /* WRITE_DAC */, 7 /* share all */, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0x02000000 /* BACKUP_SEMANTICS */, IntPtr.Zero);
-                if (dac.IsInvalid) throw new IOException($"{Path.GetFileName(path)}: cannot open ({Marshal.GetLastWin32Error()})");
-                Check(op(dac.DangerousGetHandle()), path);
-                return;
-            }
-            // A protected handle with an oplock: opening this way for reading never downloads a placeholder's content.
-            Check(CfOpenFileWithOplock(path, write ? 0x2 /* WRITE_ACCESS */ : 0, out var ph), path);
-            try
-            {
-                // Another process opening the file breaks the oplock, and Windows then closes the inner handle on its own
-                // thread. Using it without a reference raced with that and crashed the process inside cldapi.dll.
-                if (CfReferenceProtectedHandle(ph) == 0)
-                    throw new IOException($"{Path.GetFileName(path)}: in use by another process (oplock broken)", unchecked((int)0x80070020));
-                try { Check(op(CfGetWin32HandleFromProtectedHandle(ph)), path); }
-                finally { CfReleaseProtectedHandle(ph); }
-            }
-            finally { CfCloseHandle(ph); }
+            using var h = Open(path, write, isDir, IsDehydrated(attrs), exclusive && !isDir && !IsDehydrated(attrs));
+            Check(op(h.DangerousGetHandle()), path);
         }
         finally
         {
             if (readOnly) File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+        }
+    }
+
+    /// <summary>
+    /// An ordinary handle, not one from CfOpenFileWithOplock: there another process opening the file breaks the oplock,
+    /// and Windows' own thread that then closes the handle raced with CfCloseHandle and crashed the process inside
+    /// cldapi.dll (2026-10-23 to 2026-12-17), also with the handle referenced while in use.
+    /// The rights asked for on an online-only file never read or write data, so opening does not download it.
+    /// </summary>
+    private static Microsoft.Win32.SafeHandles.SafeFileHandle Open(string path, bool write, bool isDir, bool dehydrated, bool exclusive)
+    {
+        const uint ReadAttributes = 0x80, WriteData = 0x2, WriteDac = 0x40000;
+        const int AccessDenied = 5, SharingViolation = 32;
+        var access = write ? WriteDac | ReadAttributes : ReadAttributes;
+        for (var attempt = 0; ; attempt++)
+        {
+            var h = CreateFileW(path, access, exclusive ? 0u : 7u /* share all */, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0x02000000 /* BACKUP_SEMANTICS */, IntPtr.Zero);
+            if (!h.IsInvalid) return h;
+            var error = Marshal.GetLastWin32Error();
+            h.Dispose();
+            // Files another account owns may be changed but not have their permissions changed. Write access would
+            // download an online-only file in full, so never for those (2026-10-29: 5,000 files, a full disk).
+            if (error == AccessDenied && write && !dehydrated && (access & WriteDac) != 0) { access = WriteData | ReadAttributes; continue; }
+            // A virus scanner or the search indexer lets go in a moment; a file open in a program waits for the next cycle.
+            if (error == SharingViolation && attempt < 4) { Thread.Sleep(50); continue; }
+            throw new IOException($"{Path.GetFileName(path)}: {new System.ComponentModel.Win32Exception(error).Message}", unchecked((int)(0x80070000 | (uint)error)));
         }
     }
 
@@ -362,11 +370,6 @@ public static class CloudFiles
     private static extern unsafe int CfCreatePlaceholders(string baseDir, PlaceholderCreateInfo* items, uint count, int flags, out uint processed);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-    [DllImport("cldapi.dll", CharSet = CharSet.Unicode)] private static extern int CfOpenFileWithOplock(string path, int flags, out IntPtr protectedHandle);
-    [DllImport("cldapi.dll")] private static extern byte CfReferenceProtectedHandle(IntPtr protectedHandle);
-    [DllImport("cldapi.dll")] private static extern void CfReleaseProtectedHandle(IntPtr protectedHandle);
-    [DllImport("cldapi.dll")] private static extern IntPtr CfGetWin32HandleFromProtectedHandle(IntPtr protectedHandle);
-    [DllImport("cldapi.dll")] private static extern void CfCloseHandle(IntPtr handle);
     [DllImport("cldapi.dll")] private static extern int CfConvertToPlaceholder(IntPtr h, IntPtr identity, uint identityLength, int flags, IntPtr usn, IntPtr overlapped);
     [DllImport("cldapi.dll")] private static extern unsafe int CfUpdatePlaceholder(IntPtr h, FsMetadata* meta, IntPtr identity, uint identityLength, IntPtr ranges, uint rangeCount, int flags, IntPtr usn, IntPtr overlapped);
     [DllImport("cldapi.dll")] private static extern int CfSetInSyncState(IntPtr h, int state, int flags, IntPtr usn);
