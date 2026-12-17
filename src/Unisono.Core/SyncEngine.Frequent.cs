@@ -48,6 +48,34 @@ public sealed partial class SyncEngine
         ".plist", ".reg", ".env",
     };
 
+    // What compilers, package managers and the like put out: never edited, rebuilt on every computer.
+    private static readonly HashSet<string> BuiltTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dll", ".exe", ".pdb", ".obj", ".o", ".lib", ".a", ".so", ".dylib", ".pyc", ".pyo", ".class", ".jar", ".nupkg",
+        ".map", ".bin", ".dat", ".idx", ".pack", ".suo", ".user",
+    };
+
+    // Data files people do fill in by hand, although programs write them too: tables and plain text.
+    private static readonly HashSet<string> HandDataTypes = new(StringComparer.OrdinalIgnoreCase) { ".csv", ".tsv", ".txt" };
+
+    /// <summary>
+    /// Is this a file programs write rather than people: a status, settings or data file (.json, .ini, .xml), a log,
+    /// cache or database, a build's output, or something inside a .git folder? When such a file changed on two
+    /// computers there are no two edits to choose between, only an older and a newer state, and a conflict copy would
+    /// be one more file nobody can judge: the newer one is used (see <see cref="ConflictAsync"/>). Documents, notes,
+    /// source code, tables and every type not known here are people's files.
+    /// </summary>
+    public static bool WrittenByPrograms(string rel)
+    {
+        rel = rel.Replace('\\', '/').TrimStart('/');
+        if (rel.StartsWith(".git/", StringComparison.OrdinalIgnoreCase) || rel.Contains("/.git/", StringComparison.OrdinalIgnoreCase)) return true;
+        var name = PathUtil.NameOf(rel);
+        var ext = Path.GetExtension(name);
+        if (EditedTypes.Contains(ext) || HandDataTypes.Contains(ext)) return false;
+        return MachineTypes.Contains(ext) || BuiltTypes.Contains(ext) || DataTypes.Contains(ext)
+               || System.Text.RegularExpressions.Regex.IsMatch(name, @"\.log\.\d+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    }
+
     // Words in a file name that mark what a program keeps for itself.
     private static readonly string[] MachineWords =
     {

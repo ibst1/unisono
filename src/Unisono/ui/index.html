@@ -256,6 +256,11 @@ textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
         <div class="grow"><div>Pause on metered connections</div><div class="small muted" id="meteredNow">Mobile hotspots and networks marked as metered in Windows.</div></div></div>
       <div class="setting"><label class="switch"><input type="checkbox" id="optPresenting"><span></span></label>
         <div class="grow"><div>Pause during presentations and full-screen apps</div><div class="small muted">The same moments Windows holds back notifications.</div></div></div>
+      <div class="setting"><label class="switch"><input type="checkbox" id="optConflictCopies"><span></span></label>
+        <div class="grow"><div>Keep both versions when a file changed on two computers</div><div class="small muted">Off: the version saved last is used, and the older one
+          goes among the previous versions (Activity: Earlier versions), so there is nothing to sort out. On: the older one stays in the folder as
+          <span class="mono">name (conflict computer time)</span> until you decide. Notes edited in different places are merged either way,
+          and of files that programs write (status and settings files, logs, build output) the version saved last is always the one used.</div></div></div>
     </section>
     <section class="card">
       <div class="setting"><label class="switch"><input type="checkbox" id="optAutoSave"><span></span></label>
@@ -265,6 +270,11 @@ textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
         <div class="inline"><span class="small muted">after</span><input type="number" id="optAutoSaveSec" min="5" max="3600" style="width:80px"><span class="small muted">seconds</span></div></div>
       <div class="setting" id="optAutoSaveExcelRow"><label class="switch"><input type="checkbox" id="optAutoSaveExcel"><span></span></label>
         <div class="grow"><div>Excel workbooks too</div><div class="small muted">Saving from outside Excel may empty its undo list. Turn this off if you miss undo in Excel.</div></div></div>
+      <div class="setting"><label class="switch"><input type="checkbox" id="optUpdateOpenOffice"><span></span></label>
+        <div class="grow"><div>Bring new versions into open Office documents</div><div class="small muted">When a Word, Excel or PowerPoint file that is open here
+          changes on another computer: unchanged here, it is opened again with the new version (at the same place); changed here too, the other computer's
+          changes are made in the open document and saved, when they are plain paragraphs, cell contents or whole slides that do not touch what was changed here.
+          Otherwise it waits until the document is closed. Both earlier versions are kept among the previous versions.</div></div></div>
     </section>
     <section class="card">
       <div class="setting" style="align-items:flex-start"><div class="grow"><div>Ignore everywhere</div>
@@ -472,6 +482,10 @@ textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   <div class="field"><label>Folders</label>
     <div><div id="groupMembers"></div><button class="btn" id="groupAddMember" style="margin-top:6px">Add folder...</button>
       <div class="help">Missing folders are created. A folder that is not on another computer is simply left out there.</div></div></div>
+  <div class="field"><label>Ignore</label>
+    <textarea id="groupIgnore" rows="3" placeholder="one pattern per line, gitignore style, e.g.&#10;/*&#10;!/CLAUDE.md&#10;!/skills/"></textarea>
+    <div class="help">What the group leaves alone in all its folders. The patterns are part of the group, so they apply on every computer, and a computer that joins has them before its first sync.
+      With <span class="mono">/*</span> first, only what the <span class="mono">!/name</span> lines after it name is kept in step. On top of the patterns in Settings and any <span class="mono">.unisonoignore</span> in the folders.</div></div>
   <div id="groupMsg"></div>
   <div class="actions"><button class="btn danger" id="groupRemove" style="margin-right:auto" hidden>Remove group...</button><button class="btn" data-close>Cancel</button><button class="btn primary" id="groupSave">Save</button></div>
 </div></div>
@@ -775,6 +789,7 @@ function renderGroupOffers() {
     <span class="grow"><b>Sync group found: ${esc(o.name)}</b>. Another computer keeps ${o.members.length} folders in step through
       <span class="mono">${esc(o.hub)}</span>; ${o.membersHere.length} of them are on this computer.
       ${o.replaces.length ? `Joining replaces these pairs: <span class="mono">${o.replaces.map(esc).join("; ")}</span>.` : ""}
+      ${(o.ignorePatterns || []).length ? `The group leaves alone what these patterns match: <span class="mono">${o.ignorePatterns.map(esc).join("  ")}</span>.` : ""}
       Files that differ from the hub's are replaced by the hub's version (kept among the previous versions).</span>
     <button class="btn primary" data-joingroup="${esc(o.id)}">Join</button>
     <button class="btn" data-declinegroup="${esc(o.id)}">Not on this computer</button></div></div>`).join("");
@@ -788,7 +803,8 @@ function groupCard(g) {
   const missing = g.members.filter(m => !m.here).length;
   return `<div class="card groupcard"><div class="row">
     <div class="grow"><div><b>${esc(g.name)}</b> <span class="chip plain">group</span> <span class="small muted">${g.members.length} folder(s) kept in step with the hub${missing ? `, ${missing} not on this computer` : ""}</span></div>
-      <div class="small muted ellipsis" title="${esc(g.hub)}">Hub: <span class="mono">${esc(g.hub)}</span>${g.hubExists ? "" : ' <span class="chip err">missing</span>'}</div></div>
+      <div class="small muted ellipsis" title="${esc(g.hub)}">Hub: <span class="mono">${esc(g.hub)}</span>${g.hubExists ? "" : ' <span class="chip err">missing</span>'}</div>
+      ${g.ignorePatterns ? `<div class="small muted ellipsis" title="${esc(g.ignorePatterns)}">Ignores: <span class="mono">${esc(g.ignorePatterns.split("\n").join("  "))}</span></div>` : ""}</div>
     <button class="btn" data-editgroup="${esc(g.id)}">Edit group</button></div></div>`;
 }
 function renderPairs() {
@@ -919,6 +935,7 @@ function groupDialog(g) {
   $("#groupHub").value = g ? g.hub : "";
   $("#groupMembers").innerHTML = "";
   (g ? g.members.map(m => m.path) : [""]).forEach(memberRow);
+  $("#groupIgnore").value = g ? (g.ignorePatterns || "") : "";
   $("#groupRemove").hidden = !g; $("#groupMsg").innerHTML = "";
   openModal("#dlgGroup"); $("#groupName").focus();
 }
@@ -932,7 +949,7 @@ $("#groupAddMember").onclick = async () => {
 };
 async function saveGroup(confirmed) {
   const btn = $("#groupSave");
-  const group = { name: $("#groupName").value, hub: $("#groupHub").value,
+  const group = { name: $("#groupName").value, hub: $("#groupHub").value, ignorePatterns: $("#groupIgnore").value,
                   members: [...document.querySelectorAll("#groupMembers [data-member]")].map(i => i.value.trim()).filter(x => x) };
   $("#groupMsg").innerHTML = ""; busy(btn, true, "Saving...");
   try {
@@ -992,11 +1009,26 @@ async function versionsDialog(p, query) {
     const shown = files.filter(f => !q || f.rel.toLowerCase().includes(q));
     $("#verList").innerHTML = shown.length ? shown.map(f => `
       <div><div class="row"><span class="mono grow ellipsis" title="${esc(f.rel)}">${esc(f.rel)}</span>${f.exists ? "" : `<span class="chip plain">no longer here</span>`}</div>
-        ${f.versions.map(v => `<div class="row small" style="padding:3px 0 0 14px"><span class="grow muted">${esc(v.taken)} &middot; ${v.size.toLocaleString()} bytes</span>
+        ${f.versions.map(v => `<div style="padding:0;border:0"><div class="row small" style="padding:3px 0 0 14px;border:0"><span class="grow muted">${esc(v.taken)} &middot; ${v.size.toLocaleString()} bytes</span>
           <button class="btn" data-vopen="${esc(v.path)}">Open</button>
-          <button class="btn" data-vrestore="${esc(v.path)}" data-vrel="${esc(f.rel)}" data-vwhen="${esc(v.taken)}">Restore</button></div>`).join("")}</div>`).join("")
+          ${v.diff ? `<button class="btn" data-vdiff="${esc(v.path)}" data-vrel="${esc(f.rel)}" title="What differs between this version and the file as it is now">Differences</button>` : ""}
+          ${v.compareIn ? `<button class="btn" data-vcmp="${esc(v.path)}" data-vrel="${esc(f.rel)}" data-vwhen="${esc(v.taken)}" title="${esc(v.compareIn)}'s own comparison with the file as it is now">Compare in ${esc(v.compareIn)}</button>` : ""}
+          <button class="btn" data-vrestore="${esc(v.path)}" data-vrel="${esc(f.rel)}" data-vwhen="${esc(v.taken)}">Restore</button></div>
+          <div class="diff" hidden style="padding:6px 0 2px 14px"></div></div>`).join("")}</div>`).join("")
       : `<div class="muted">${files.length ? "Nothing matches." : "No earlier versions yet. A copy is kept whenever Unisono replaces a file on this computer with a newer one."}</div>`;
     document.querySelectorAll("[data-vopen]").forEach(b => b.onclick = () => call("versions.open", { path: b.dataset.vopen }).catch(e => toast(e.message, true)));
+    document.querySelectorAll("[data-vdiff]").forEach(b => b.onclick = async () => {
+      const box = b.closest(".row").nextElementSibling;
+      if (!box.hidden) { box.hidden = true; return; }
+      try { showDiff(box, await call("versions.diff", { id: p.id, rel: b.dataset.vrel, path: b.dataset.vdiff }), "only in this version", "only in the file as it is now"); }
+      catch (e) { toast(e.message, true); }
+    });
+    document.querySelectorAll("[data-vcmp]").forEach(b => b.onclick = async () => {
+      busy(b, true, "Opening...");
+      try { await call("versions.compare", { id: p.id, rel: b.dataset.vrel, path: b.dataset.vcmp, when: b.dataset.vwhen }); }
+      catch (e) { toast(e.message, true); }
+      finally { busy(b, false); }
+    });
     document.querySelectorAll("[data-vrestore]").forEach(b => b.onclick = async () => {
       if (!await confirmBox("Restore a version", [`Put the copy from ${b.dataset.vwhen} back as ${b.dataset.vrel}? The current file is kept as a version first.`])) return;
       try { await call("versions.restore", { id: p.id, rel: b.dataset.vrel, path: b.dataset.vrestore }); toast("Restored; syncing now"); draw(await call("versions.list", { id: p.id })); }
@@ -1233,7 +1265,8 @@ async function conflictsDialog() {
         ${c.originalExists ? `<button class="btn" data-copen="${esc(c.pairId)}" data-crel="${esc(c.originalRel)}">Open</button>` : ""}</div>
       <div class="row small" style="padding:3px 0 0 14px"><span class="grow muted">${c.kind === "edited" ? "Edited" : "Conflict"} copy from ${esc(c.machine)}, ${esc(c.when)}: ${esc(when(c.modified))}, ${kb(c.size)}</span>
         <button class="btn" data-copen="${esc(c.pairId)}" data-crel="${esc(c.rel)}">Open</button>
-        ${c.isText && c.originalExists ? `<button class="btn" data-cdiff="${esc(c.pairId)}" data-crel="${esc(c.rel)}" title="What differs between the copy and the current version">Differences</button>` : ""}
+        ${c.canDiff && c.originalExists ? `<button class="btn" data-cdiff="${esc(c.pairId)}" data-crel="${esc(c.rel)}" title="What differs between the copy and the current version">Differences</button>` : ""}
+        ${c.compareIn && c.originalExists ? `<button class="btn" data-ccmp="${esc(c.pairId)}" data-crel="${esc(c.rel)}" title="${esc(c.compareIn)}'s own comparison, formatting and tables included">Compare in ${esc(c.compareIn)}</button>` : ""}
         ${c.canMerge ? `<button class="btn" data-cres="merge" data-cpair="${esc(c.pairId)}" data-crel="${esc(c.rel)}" title="Both edits go into the current version; lines changed on both sides are marked">Merge</button>` : ""}
         ${c.kind === "conflict" || !c.originalExists ? `<button class="btn" data-cres="keepCopy" data-cpair="${esc(c.pairId)}" data-crel="${esc(c.rel)}" title="The copy's content replaces the current version (kept among earlier versions)">Keep the copy</button>` : ""}
         <button class="btn" data-cres="keepOriginal" data-cpair="${esc(c.pairId)}" data-crel="${esc(c.rel)}" title="The copy goes to the Recycle Bin">${c.originalExists ? "Keep the current version" : "Delete the copy"}</button></div>
@@ -1250,12 +1283,23 @@ async function conflictsDialog() {
     if (!box.hidden) { box.hidden = true; return; }
     try {
       const lines = await call("conflicts.diff", { id: b.dataset.cdiff, rel: b.dataset.crel });
-      const changed = lines.some(l => l.op === "-" || l.op === "+");
-      box.innerHTML = `<div class="small muted" style="padding:0 0 4px"><span class="del">- only in the copy</span> &nbsp; <span class="add">+ only in the current version</span></div><pre>${
-        changed ? lines.map(l => l.op === "~" ? `<span class="gap">… ${esc(l.text)}</span>` : `<span class="${l.op === "-" ? "del" : l.op === "+" ? "add" : ""}">${l.op} ${esc(l.text)}</span>`).join("\n") : "The two have the same text."}</pre>`;
-      box.hidden = false;
+      showDiff(box, lines, "only in the copy", "only in the current version");
     } catch (e) { toast(e.message, true); }
   });
+  document.querySelectorAll("[data-ccmp]").forEach(b => b.onclick = async () => {
+    busy(b, true, "Opening...");
+    try { await call("conflicts.compare", { id: b.dataset.ccmp, rel: b.dataset.crel }); }
+    catch (e) { toast(e.message, true); }
+    finally { busy(b, false); }
+  });
+}
+// A comparison ('-' only on the left, '+' only on the right, '~' left out or a note) into a .diff box. Word, Excel and
+// PowerPoint files come paragraph by paragraph, cell by cell or slide by slide.
+function showDiff(box, lines, leftLabel, rightLabel) {
+  const changed = lines.some(l => l.op === "-" || l.op === "+" || l.op === "~" && l.text.startsWith("also changed"));
+  box.innerHTML = `<div class="small muted" style="padding:0 0 4px"><span class="del">- ${esc(leftLabel)}</span> &nbsp; <span class="add">+ ${esc(rightLabel)}</span></div><pre>${
+    changed ? lines.map(l => l.op === "~" ? `<span class="gap">… ${esc(l.text)}</span>` : `<span class="${l.op === "-" ? "del" : l.op === "+" ? "add" : ""}">${l.op} ${esc(l.text)}</span>`).join("\n") : "The two have the same content."}</pre>`;
+  box.hidden = false;
 }
 $("#btnConflicts").onclick = conflictsDialog;
 $("#conflictRefresh").onclick = conflictsDialog;
@@ -1547,9 +1591,10 @@ function renderSettings() {
   if (document.activeElement !== $("#optKeep")) $("#optKeep").value = o.keepVersions;
   if (document.activeElement !== $("#optDays")) $("#optDays").value = o.keepVersionsDays;
   if (document.activeElement !== $("#optCheckDays")) $("#optCheckDays").value = o.checkContentDays;
-  $("#optMetered").checked = o.pauseOnMetered; $("#optPresenting").checked = o.pauseWhilePresenting;
+  $("#optMetered").checked = o.pauseOnMetered; $("#optPresenting").checked = o.pauseWhilePresenting; $("#optConflictCopies").checked = o.conflictCopies;
   $("#optExplorer").checked = o.explorerMenu;
   $("#optAutoSave").checked = o.autoSaveOffice; $("#optAutoSaveExcel").checked = o.autoSaveExcel;
+  $("#optUpdateOpenOffice").checked = o.updateOpenOffice;
   $("#optAutoSaveExcelRow").hidden = !o.autoSaveOffice;
   if (document.activeElement !== $("#optAutoSaveSec")) $("#optAutoSaveSec").value = o.autoSaveSeconds;
   $("#meteredNow").textContent = "Mobile hotspots and networks marked as metered in Windows. The current connection is " + (o.metered ? "metered." : "not metered.");
@@ -1573,11 +1618,13 @@ $("#optDays").onchange = e => setOpt({ keepVersionsDays: parseInt(e.target.value
 $("#optMetered").onchange = e => setOpt({ pauseOnMetered: e.target.checked });
 $("#optCheckDays").onchange = e => setOpt({ checkContentDays: parseInt(e.target.value || "0", 10) });
 $("#optPresenting").onchange = e => setOpt({ pauseWhilePresenting: e.target.checked });
+$("#optConflictCopies").onchange = e => setOpt({ conflictCopies: e.target.checked });
 $("#optExplorer").onchange = e => setOpt({ explorerMenu: e.target.checked });
 $("#optAutoSave").onchange = e => setOpt({ autoSaveOffice: e.target.checked });
 $("#optAutoUpdate").onchange = e => setOpt({ autoUpdate: e.target.checked });
 $("#optCheckGitHub").onchange = e => setOpt({ checkGitHub: e.target.checked });
 $("#optAutoSaveExcel").onchange = e => setOpt({ autoSaveExcel: e.target.checked });
+$("#optUpdateOpenOffice").onchange = e => setOpt({ updateOpenOffice: e.target.checked });
 $("#optAutoSaveSec").onchange = e => setOpt({ autoSaveSeconds: parseInt(e.target.value || "30", 10) });
 $("#optIgnore").oninput = () => $("#optIgnore").dataset.dirty = "1";
 $("#optIgnoreSave").onclick = async () => { await setOpt({ ignorePatterns: $("#optIgnore").value }); delete $("#optIgnore").dataset.dirty; toast("Ignore patterns saved"); };
@@ -1678,7 +1725,7 @@ const ACT = {
   "uploaded": ["&#8593;", "uploaded"], "uploaded change": ["&#8593;", "uploaded change"], "downloaded": ["&#8595;", "downloaded"],
   "deleted remotely": ["&#10005;", "deleted on the other side"], "deleted here": ["&#10005;", "deleted here"],
   "moved remotely": ["&#8594;", "moved on the other side"], "moved here": ["&#8594;", "moved here"],
-  "conflict": ["!", "conflict"], "merged": ["&#8644;", "merged"], "kept aside": ["!", "kept aside"], "exported": ["&#8595;", "exported"], "written back": ["&#8593;", "written back"],
+  "conflict": ["!", "conflict"], "merged": ["&#8644;", "merged"], "newer used": ["&#8644;", "newer version used"], "kept aside": ["!", "kept aside"], "exported": ["&#8595;", "exported"], "written back": ["&#8593;", "written back"],
   "restored": ["&#8634;", "restored"], "freed up space": ["&#9729;", "online-only"],
 };
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
@@ -1703,7 +1750,7 @@ function drawActivity() {
   const q = $("#actSearch").value.trim().toLowerCase(), pair = $("#actPair").value, kind = $("#actKind").value;
   const shown = activity.filter(a => (!pair || a.pairId === pair) && (!q || a.rel.toLowerCase().includes(q))
     && (!kind || (kind === "up" ? a.action.startsWith("uploaded") || a.action === "written back" : kind === "down" ? a.action === "downloaded" || a.action === "exported"
-      : kind === "deleted" ? a.action.startsWith("deleted") : kind === "moved" ? a.action.startsWith("moved") : kind === "conflict" ? a.action === "conflict" || a.action === "kept aside" || a.action === "merged" : true)));
+      : kind === "deleted" ? a.action.startsWith("deleted") : kind === "moved" ? a.action.startsWith("moved") : kind === "conflict" ? a.action === "conflict" || a.action === "kept aside" || a.action === "merged" || a.action === "newer used" : true)));
   const count = f => activity.filter(f).length;
   $("#actSummary").textContent = activity.length
     ? `${count(a => a.action.startsWith("uploaded"))} up, ${count(a => a.action === "downloaded")} down, ${count(a => a.action.startsWith("deleted"))} deleted, ${count(a => a.action.startsWith("moved"))} moved, ${count(a => a.action === "conflict")} conflicts` + (count(a => a.action === "merged") ? `, ${count(a => a.action === "merged")} merged` : "") +
@@ -1711,7 +1758,7 @@ function drawActivity() {
     : "";
   const size = n => n < 0 ? "" : n < 1024 ? n + " bytes" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
   // Only where a file was replaced or removed here is there an earlier version to look at.
-  const withVersions = a => !a.rel.endsWith("/") && (["deleted here", "conflict", "merged", "restored"].includes(a.action)
+  const withVersions = a => !a.rel.endsWith("/") && (["deleted here", "conflict", "merged", "newer used", "restored"].includes(a.action)
     || (a.action === "downloaded" && !(a.detail || "").startsWith("new")));
   $("#actList").innerHTML = shown.length ? shown.slice(0, 1500).map((a, i) => { const [icon, label] = ACT[a.action] || ["&middot;", a.action]; return `<div class="row actrow">
       <span class="muted small" style="width:62px">${esc(a.time)}</span>

@@ -58,6 +58,7 @@ sealed partial class HostForm : Form
         _bridge = new Bridge(this, _log, _host, _settings, StartHostAsync, QueueState);
         _host.AutoPauseReason = () => AutoPause.Reason(_bridge.Config.Options);
         _autoSave = new OfficeAutoSave(_log, () => _bridge.Config, _host.IsExport);
+        _host.OpenDocuments = _autoSave;
 
         Text = "Unisono";
         Icon = IconFor(Ui.Grey);
@@ -90,7 +91,7 @@ sealed partial class HostForm : Form
                 OnUi(() => _tray.ShowBalloonTip(10000, "Unisono", string.Join("\n", stats.Notices.Take(2)), ToolTipIcon.Info));
             else if (stats.Conflicts > 0)
                 OnUi(() => _tray.ShowBalloonTip(10000, ConflictBalloonTitle,
-                    $"{stats.Conflicts} file(s) in {ps.Pair.Name} changed on both sides in the same place. Both versions were kept. Click to compare them and keep one or merge them.",
+                    $"{stats.Conflicts} file(s) in {ps.Pair.Name} changed on both sides. Both versions were kept. Click to compare them and keep one or merge them.",
                     ToolTipIcon.Warning));
         };
         _host.HealthProblem += ps => OnUi(() =>

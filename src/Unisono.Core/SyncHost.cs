@@ -35,8 +35,14 @@ public sealed class PairStatus
     public string? WaitingFor { get; set; }
     public CycleStats? LastStats { get; set; }
     public string? LastError { get; set; }
-    /// <summary>Conflict copies in the pair not sorted out yet, as of the last cycle (the tray stays amber while there are any).</summary>
+    /// <summary>
+    /// Conflict copies in the pair not sorted out yet, as of the last cycle (the tray stays amber while there are any).
+    /// A copy that several pairs hold (a sync group's: the hub's pair and every member's) counts for one of them only,
+    /// so the pairs' numbers add up to the number of conflicts (see SyncHost.CountConflictCopies).
+    /// </summary>
     public int ConflictCopies { get; set; }
+    /// <summary>The pair's conflict copies, each by its <see cref="ConflictCopy.KeyOf"/>.</summary>
+    public IReadOnlyList<string> ConflictKeys { get; set; } = Array.Empty<string>();
     /// <summary>The pair's folder (local, or a folder pair's other one) was deleted: the window offers to remove the pair.</summary>
     public string? FolderGone { get; set; }
     /// <summary>The user chose to keep the pair although its folder is gone: not offered again until the folder is back and gone again.</summary>
@@ -499,7 +505,7 @@ public sealed class SyncHost : IAsyncDisposable
                                 try { Converted?.Invoke(ps); } catch { }
                             }
                             if (ps.Status != "in sync") Update(ps, "syncing");
-                            rt.Engine ??= new SyncEngine(await stores.CreateAsync(ps.Pair, ct), ps.Pair, _log, pairs.Select(x => x.Pair).ToList(), _options);
+                            rt.Engine ??= new SyncEngine(await stores.CreateAsync(ps.Pair, ct), ps.Pair, _log, pairs.Select(x => x.Pair).ToList(), _options) { OpenDocuments = OpenDocuments };
                             var engine = rt.Engine;
                             // With other pairs to serve, a long job (thousands of uploads) is done in turns of a few minutes.
                             engine.TimeBudget = pairs.Count > 1 ? TurnLength : null;
@@ -524,7 +530,8 @@ public sealed class SyncHost : IAsyncDisposable
                             if (ps.Pair.Kind == RemoteKind.Drive) _exports[ps.Pair.Id] = engine.ExportedFiles();
                             followUp |= engine.NeedsFollowUp;
                             ps.LastStats = stats;
-                            ps.ConflictCopies = engine.ConflictCopyCount;
+                            ps.ConflictKeys = engine.ConflictCopyKeys;
+                            CountConflictCopies();
                             ps.NeedsPassphrase = false;
                             ps.VaultGone = false;
                             ps.LastSync = DateTime.Now;
@@ -610,6 +617,21 @@ public sealed class SyncHost : IAsyncDisposable
         }
     }
 
+    /// <summary>Word, Excel and PowerPoint documents open on this computer (the tray app's), for the engines (see SyncEngine.OpenOffice.cs).</summary>
+    public IOpenDocuments? OpenDocuments { get; set; }
+
+    /// <summary>
+    /// Shares out the conflict copies among the pairs so that each is counted once: a sync group's conflict lies in the
+    /// hub and in every member, and the hub's copy also in the pair the hub is part of. The ordinary pairs count theirs
+    /// first, the group's pairs what is left (a copy that has not reached the hub yet, a hub outside every pair).
+    /// </summary>
+    private void CountConflictCopies()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in Pairs.OrderBy(p => p.Pair.Group != null))
+            p.ConflictCopies = p.ConflictKeys.Count(seen.Add);
+    }
+
     /// <summary>
     /// Registers a files-on-demand pair's folder and answers Windows when an online-only file in it is opened. A problem
     /// here (folder inside OneDrive, ...) is reported on the pair; its cycles then fail with the same explanation.
@@ -638,6 +660,11 @@ public sealed class SyncHost : IAsyncDisposable
                     t.Complete();
                 }
                 catch { store = null; throw; } // e.g. a NAS session the sync loop has replaced: reconnect next time
+                // A note opened from its online-only placeholder is usually edited right away: what was downloaded is
+                // the base a later merge needs (an online-only file had none kept; a wrong one is never used, see MergeBase).
+                try { if (MergeBase.Wanted(rel, size)) MergeBase.Save(pair, rel, File.ReadAllBytes(tmp)); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
                 return tmp;
             }, _log, pair.Name);
         }

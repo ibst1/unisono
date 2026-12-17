@@ -174,6 +174,14 @@ public sealed class AppOptions
     public int KeepVersions { get; set; } = 5;
     /// <summary>Kept versions older than this are pruned (0 = no age limit).</summary>
     public int KeepVersionsDays { get; set; } = 30;
+    /// <summary>
+    /// A file changed on both sides that could not be merged: off (the default), the newer version is used and the
+    /// older one goes among the previous versions; on, both are kept, the local one as "name (conflict COMPUTER time)".
+    /// With <see cref="KeepVersions"/> at 0 there is nowhere to keep the older one, so both are kept then too.
+    /// On, it covers the files people edit only: of a file programs write (a status or settings file, a log, a build's
+    /// output; see SyncEngine.WrittenByPrograms) the newer version is always the one used.
+    /// </summary>
+    public bool ConflictCopies { get; set; }
     /// <summary>Every this many days each pair's content is checked (see <see cref="ContentCheck"/>); 0 = only on request.</summary>
     public int CheckContentDays { get; set; } = 7;
     /// <summary>Where kept versions go; empty = the "versions" folder in Unisono's data folder. May contain %VARS%.</summary>
@@ -194,6 +202,12 @@ public sealed class AppOptions
     public int AutoSaveSeconds { get; set; } = 30;
     /// <summary>Excel workbooks too (saving from outside may empty Excel's undo list, so it can be left out).</summary>
     public bool AutoSaveExcel { get; set; } = true;
+    /// <summary>
+    /// A Word, Excel or PowerPoint file that is open here when a new version comes in: opened again with it (unchanged
+    /// here), or the other computer's changes made in the open document (changed on both, see OfficeMerge), instead of
+    /// waiting until it is closed. Needs the tray app (it reaches Office); the command line always waits.
+    /// </summary>
+    public bool UpdateOpenOffice { get; set; } = true;
     /// <summary>A new Unisono.exe in place (from a build, or synced from another computer) is started by itself, when idle.</summary>
     public bool AutoUpdate { get; set; } = true;
     /// <summary>Once a day, ask GitHub whether a newer Unisono has been released (see <see cref="UpdateCheck"/>); it is only told, never downloaded.</summary>

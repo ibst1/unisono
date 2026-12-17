@@ -185,11 +185,19 @@ sealed class Bridge : IAsyncDisposable
             case "versions.list":
             {
                 var pair = FindPair(Str(p, "id"));
-                return VersionStore.List(pair).Select(f => new
+                return VersionStore.List(pair).Select(f =>
                 {
-                    rel = f.Rel,
-                    exists = File.Exists(Path.Combine(pair.LocalFullPath, f.Rel.Replace('/', '\\'))),
-                    versions = f.Versions.Select(v => new { path = v.CopyPath, taken = VersionLabel(v), size = v.Size }),
+                    var current = new FileInfo(Path.Combine(pair.LocalFullPath, f.Rel.Replace('/', '\\')));
+                    return new
+                    {
+                        rel = f.Rel,
+                        exists = current.Exists,
+                        versions = f.Versions.Select(v =>
+                        {
+                            var (canDiff, compareIn) = current.Exists ? Conflicts.Comparable(f.Rel, v.Size, current.Length) : (false, null);
+                            return new { path = v.CopyPath, taken = VersionLabel(v), size = v.Size, diff = canDiff, compareIn };
+                        }),
+                    };
                 });
             }
             case "versions.restore":
@@ -255,6 +263,31 @@ sealed class Bridge : IAsyncDisposable
             {
                 var pair = FindPair(Str(p, "id"));
                 return await Task.Run(() => Conflicts.Diff(pair, Str(p, "rel")!).Select(d => new { op = d.Op.ToString(), text = d.Text }).ToList());
+            }
+            case "conflicts.compare":
+            {
+                // In Word or PowerPoint's own comparison: the copy, and what the current version has instead.
+                var pair = FindPair(Str(p, "id"));
+                var (copy, original) = Conflicts.PathsOf(pair, Str(p, "rel")!);
+                if (!File.Exists(original)) throw new InvalidOperationException("The original is gone; only the copy is left.");
+                await Office().CompareAsync(copy, original, "the copy", "the current version");
+                return null;
+            }
+            case "versions.diff":
+            case "versions.compare":
+            {
+                // A kept version against the file as it is now.
+                var pair = FindPair(Str(p, "id"));
+                var version = Path.GetFullPath(Str(p, "path")!);
+                if (!version.StartsWith(Path.GetFullPath(VersionStore.Root), StringComparison.OrdinalIgnoreCase) || !File.Exists(version))
+                    throw new InvalidOperationException("Not a kept version.");
+                var root = pair.LocalFullPath.TrimEnd('\\');
+                var current = Path.GetFullPath(Path.Combine(root, (Str(p, "rel") ?? "").Replace('/', '\\')));
+                if (!current.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase) || !File.Exists(current)) throw new InvalidOperationException("The file is no longer there.");
+                if (method == "versions.diff")
+                    return await Task.Run(() => Conflicts.DiffFiles(version, current, current).Select(d => new { op = d.Op.ToString(), text = d.Text }).ToList());
+                await Office().CompareAsync(version, current, "version " + (Str(p, "when") ?? "kept"), "the current file");
+                return null;
             }
             case "conflicts.open":
             {
@@ -412,6 +445,8 @@ sealed class Bridge : IAsyncDisposable
                 }
                 if (p.TryGetProperty("pauseOnMetered", out var pm)) { o.PauseOnMetered = pm.GetBoolean(); changed = true; }
                 if (p.TryGetProperty("pauseWhilePresenting", out var pp)) { o.PauseWhilePresenting = pp.GetBoolean(); changed = true; }
+                if (p.TryGetProperty("conflictCopies", out var cc)) { o.ConflictCopies = cc.GetBoolean(); changed = true; }
+                if (p.TryGetProperty("updateOpenOffice", out var uo)) { o.UpdateOpenOffice = uo.GetBoolean(); changed = true; }
                 if (Str(p, "ignorePatterns") is { } ig) { o.IgnorePatterns = Lines(ig); changed = true; }
                 if (p.TryGetProperty("explorerMenu", out var em)) { o.ExplorerMenu = em.GetBoolean(); changed = true; }
                 // AutoSave is read by OfficeAutoSave each round: saved, but no need to restart syncing.
@@ -512,10 +547,11 @@ sealed class Bridge : IAsyncDisposable
         {
             id = g.Id, name = g.Name, hub = g.HubFullPath, hubExists = Directory.Exists(g.HubFullPath),
             members = g.Members.Select(m => new { path = SyncGroups.Full(m), here = Directory.Exists(SyncGroups.Full(m)) }),
+            ignorePatterns = string.Join("\n", g.IgnorePatterns),
         }),
         groupOffers = _offers.Select(o => new
         {
-            id = o.Id, name = o.Name, hub = o.Hub, members = o.Members, membersHere = o.MembersHere,
+            id = o.Id, name = o.Name, hub = o.Hub, members = o.Members, membersHere = o.MembersHere, ignorePatterns = o.File.IgnorePatterns,
             replaces = o.Replaces.Select(r => $"{r.LocalFullPath} \u21c6 {r.Name}"),
         }),
         conflictCopies = _host.Pairs.Sum(s => s.ConflictCopies),
@@ -526,10 +562,12 @@ sealed class Bridge : IAsyncDisposable
         {
             keepVersions = Config.Options.KeepVersions, keepVersionsDays = Config.Options.KeepVersionsDays, checkContentDays = Config.Options.CheckContentDays,
             pauseOnMetered = Config.Options.PauseOnMetered, pauseWhilePresenting = Config.Options.PauseWhilePresenting,
+            conflictCopies = Config.Options.ConflictCopies,
             ignorePatterns = string.Join("\n", Config.Options.IgnorePatterns), metered = AutoPause.IsMetered(),
             versionsDir = VersionStore.Root, versionsFolder = Config.Options.VersionsFolder ?? "", versionsDefault = string.IsNullOrWhiteSpace(Config.Options.VersionsFolder),
             explorerMenu = Config.Options.ExplorerMenu,
             autoSaveOffice = Config.Options.AutoSaveOffice, autoSaveSeconds = Config.Options.AutoSaveSeconds, autoSaveExcel = Config.Options.AutoSaveExcel,
+            updateOpenOffice = Config.Options.UpdateOpenOffice,
             autoUpdate = Config.Options.AutoUpdate, checkGitHub = Config.Options.CheckGitHub,
         },
     };
@@ -611,6 +649,7 @@ sealed class Bridge : IAsyncDisposable
         var hub = (Str(d, "hub") ?? "").Trim();
         g.Hub = hub.Length == 0 ? "" : Keep(hub, before);
         g.Members = StrList(d, "members").Where(m => m.Trim().Length > 0).Select(m => Keep(m, before)).ToList();
+        if (Str(d, "ignorePatterns") is { } ignoreText) g.IgnorePatterns = Lines(ignoreText);
         var hubMoved = original != null && !SyncGroups.Same(original.Hub, g.Hub);
         if (SyncGroups.Problem(Config, g) is { } problem) throw new InvalidOperationException(problem);
 
@@ -660,6 +699,7 @@ sealed class Bridge : IAsyncDisposable
         if (s.Trashed > 0) parts.Add($"{s.Trashed} deleted remotely");
         if (s.Recycled > 0) parts.Add($"{s.Recycled} to Recycle Bin");
         if (s.Merged > 0) parts.Add($"{s.Merged} merged");
+        if (s.NewerUsed > 0) parts.Add($"{s.NewerUsed} newer version(s) used");
         if (s.Conflicts > 0) parts.Add($"{s.Conflicts} conflict(s)");
         return parts.Count == 0 ? "no changes" : string.Join(", ", parts);
     }
@@ -894,6 +934,9 @@ sealed class Bridge : IAsyncDisposable
     }
 
     // ------------------------------------------------------------------ pairs
+
+    /// <summary>Word and PowerPoint, reached on the tray app's Office thread (see OfficeAutoSave.Live.cs).</summary>
+    private OfficeAutoSave Office() => _host.OpenDocuments as OfficeAutoSave ?? throw new InvalidOperationException("Office cannot be reached from here.");
 
     private SyncPair FindPair(string? id) =>
         Config.Pairs.FirstOrDefault(x => x.Id == id) ?? throw new InvalidOperationException("That pair no longer exists.");

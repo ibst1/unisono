@@ -1,0 +1,9 @@
+<Project>
+
+  <!-- Backups\<timestamp>\ folders next to changed files (the Reprise convention) hold copies, not source: without this,
+       a backed-up .cs file would be compiled a second time. -->
+  <PropertyGroup>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**/Backups/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+</Project>

@@ -1,7 +1,8 @@
 namespace Unisono;
 
 /// <summary>
-/// The last synced content of each mergeable text file (see <see cref="TextMerge"/>), under base\&lt;pair&gt;\&lt;path&gt;:
+/// The last synced content of each mergeable text file (see <see cref="TextMerge"/>) and Word, Excel and PowerPoint
+/// file (see <see cref="OfficeMerge"/>), under base\&lt;pair&gt;\&lt;path&gt;:
 /// the common ancestor a three-way merge needs when the file then changes on both sides. Only the md5 is in the state
 /// file, which is how a kept copy is checked before use; a copy that does not match is never used.
 /// A conflict copy made when the edits overlapped gets the ancestor too (base\&lt;pair&gt;.ancestors\&lt;copy path&gt;), so
@@ -14,7 +15,12 @@ public static class MergeBase
     private static string AncestorDirFor(SyncPair pair) => Path.Combine(Root, pair.Id + ".ancestors");
     private static string Under(string dir, string rel) => Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar));
 
-    public static bool Wanted(string rel, long size) => TextMerge.Eligible(rel) && size <= TextMerge.MaxBytes;
+    /// <summary>
+    /// Text files that can be merged, and Word, Excel and PowerPoint files up to <see cref="OfficeMerge.MaxBytes"/>: the
+    /// other side's changes to one of those can be made in it while it is open (see SyncEngine.OpenOffice.cs).
+    /// </summary>
+    public static bool Wanted(string rel, long size) =>
+        TextMerge.Eligible(rel) && size <= TextMerge.MaxBytes || OfficeMerge.Handles(rel) && size <= OfficeMerge.MaxBytes;
 
     public static bool Has(SyncPair pair, string rel) => File.Exists(Under(DirFor(pair), rel));
 

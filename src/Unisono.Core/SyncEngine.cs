@@ -16,16 +16,16 @@ public sealed class VaultGoneException : Exception
 
 public sealed class CycleStats
 {
-    public int Downloaded, Uploaded, Exported, Linked, Trashed, Recycled, Conflicts, Merged, Errors, Moved, Online;
+    public int Downloaded, Uploaded, Exported, Linked, Trashed, Recycled, Conflicts, Merged, NewerUsed, Errors, Moved, Online;
     /// <summary>Things the user should hear about right away (the tray shows them), beyond the log.</summary>
     public List<string> Notices { get; } = new();
     /// <summary>Files found to change very often (see <see cref="SyncEngine.FrequentTransfers"/>), each reported once.</summary>
     public List<string> Frequent { get; } = new();
     /// <summary>The last item error of the cycle ("path: message"), for the health warning.</summary>
     public string? LastErrorText { get; set; }
-    public bool Any => Downloaded + Uploaded + Exported + Linked + Trashed + Recycled + Conflicts + Merged + Errors + Moved + Online > 0;
+    public bool Any => Downloaded + Uploaded + Exported + Linked + Trashed + Recycled + Conflicts + Merged + NewerUsed + Errors + Moved + Online > 0;
     public override string ToString() =>
-        $"{Downloaded} down, {Uploaded} up, {Moved} moved,{(Online > 0 ? $" {Online} online-only," : "")} {Exported} exported, {Linked} linked, {Trashed} deleted remotely, {Recycled} recycled locally, {Conflicts} conflicts,{(Merged > 0 ? $" {Merged} merged," : "")} {Errors} errors";
+        $"{Downloaded} down, {Uploaded} up, {Moved} moved,{(Online > 0 ? $" {Online} online-only," : "")} {Exported} exported, {Linked} linked, {Trashed} deleted remotely, {Recycled} recycled locally, {Conflicts} conflicts,{(Merged > 0 ? $" {Merged} merged," : "")}{(NewerUsed > 0 ? $" {NewerUsed} newer version(s) used," : "")} {Errors} errors";
 }
 
 /// <summary>One thing a dry run found it would do.</summary>
@@ -168,6 +168,11 @@ public sealed partial class SyncEngine
     /// <summary>How many conflict copies (and kept-aside Word edits) the pair holds, as of the last cycle.</summary>
     public int ConflictCopyCount => _state.Entries.Values.Count(e => e.Kind == EntryKind.File &&
         ConflictCopy.OriginalOf(e.Path) is { } original && _state.Entries.ContainsKey(original));
+
+    /// <summary>The same copies, each by its <see cref="ConflictCopy.KeyOf"/>: the host counts a sync group's conflict once.</summary>
+    public IReadOnlyList<string> ConflictCopyKeys => _state.Entries.Values
+        .Where(e => e.Kind == EntryKind.File && ConflictCopy.OriginalOf(e.Path) is { } original && _state.Entries.ContainsKey(original))
+        .Select(e => ConflictCopy.KeyOf(_pair, e.Path)).ToList();
 
     /// <summary>The local files that are exports of Google documents (their edits go back into the document). Call between cycles.</summary>
     public HashSet<string> ExportedFiles() =>
@@ -827,11 +832,20 @@ public sealed partial class SyncEngine
                     _log.Warn($"[{_pair.Name}] '{rel}' vanished remotely while changed locally; it will be uploaded as new");
                     return;
                 }
+                var pending = s.PendingMd5;
                 if (!RemoteUnchanged(current, s) && _pair.Direction == SyncDirection.TwoWay)
                 {
                     remote[rel] = current;
                     if (await SameContentAsync(current, path, ct)) { RecordFile(rel, current, path); return; }
                     await ConflictAsync(current, rel, path, remote, stats, "changed on both sides", ct);
+                    return;
+                }
+                // The remote file turned out to be this computer's own earlier upload (see RemoteUnchanged): when the
+                // file was not saved again since, that upload is all there was to do.
+                if (pending != null && s.PendingMd5 == null && await SameContentAsync(current, path, ct))
+                {
+                    remote[rel] = current;
+                    RecordFile(rel, current, path);
                     return;
                 }
                 await UploadChangeAsync(current, rel, path, l, remote, stats, ct);
@@ -875,7 +889,11 @@ public sealed partial class SyncEngine
             await KeepRemoteVersionAsync(node, rel, ct);
             fresh = await Tracked(SyncActivity.Direction.Up, rel, l.Size, () => _store.UploadNewAsync(path, rel, parent, ct));
         }
-        else fresh = await Tracked(SyncActivity.Direction.Up, rel, l.Size, () => _store.UploadUpdateAsync(path, node, ct));
+        else
+        {
+            NoteUpload(rel, path);
+            fresh = await Tracked(SyncActivity.Direction.Up, rel, l.Size, () => _store.UploadUpdateAsync(path, node, ct));
+        }
         remote[rel] = fresh;
         if (!DryRun) Uploaded(path, fresh.Id);
         RecordFile(rel, fresh, path);
@@ -889,12 +907,18 @@ public sealed partial class SyncEngine
     {
         if (!keep && !KeepLocal(path)) { Placeholder(node, path, stats, why); return; }
         string? parked = null;
-        if (OpenElsewhere(path) && (DryRun || !IsProgramFile(path) || (parked = Park(path, node.RelPath)) == null))
+        if (OpenElsewhere(path))
         {
-            // Replacing a file that Word or Excel has open would let its next save undo the new version. A running
-            // program is moved aside instead (see SyncEngine.Programs.cs), when Windows allows it.
-            WarnOnce("open:" + node.RelPath, $"'{node.RelPath}' is open in another program; the new version comes once it is closed");
-            return;
+            // Open in Word, Excel or PowerPoint and unchanged here: the open document is opened again with the new version
+            // (see SyncEngine.OpenOffice.cs).
+            if (await IntoOpenDocumentAsync(node, path, stats, why, ct)) return;
+            if (DryRun || !IsProgramFile(path) || (parked = Park(path, node.RelPath)) == null)
+            {
+                // Replacing a file that Word or Excel has open would let its next save undo the new version. A running
+                // program is moved aside instead (see SyncEngine.Programs.cs), when Windows allows it.
+                WarnOnce("open:" + node.RelPath, $"'{node.RelPath}' is open in another program; the new version comes once it is closed");
+                return;
+            }
         }
         _doneThisCycle.Add(node.RelPath);
         var pin = OnDemand && (keep || InAppDir(path) || ParentPinned(path) || (File.Exists(path) && CloudFiles.IsPinned(File.GetAttributes(path))));
@@ -919,8 +943,11 @@ public sealed partial class SyncEngine
     }
 
     /// <summary>
-    /// A text file with history is first merged (see <see cref="TryMergeAsync"/>). Otherwise both are kept: the local
-    /// version is renamed and uploaded as its own file, the remote version takes the original name.
+    /// A text file with history is first merged (see <see cref="TryMergeAsync"/>). Otherwise the newer version is used
+    /// (see <see cref="NewerWinsAsync"/>), or, with <see cref="AppOptions.ConflictCopies"/> on, both are kept: the local
+    /// version is renamed and uploaded as its own file, the remote version takes the original name. Both are kept only
+    /// of files people edit: of a file programs write (see <see cref="WrittenByPrograms"/>) that changed on both sides
+    /// the newer version is used whatever the setting, the older one going to the previous versions.
     /// </summary>
     private async Task ConflictAsync(RemoteNode node, string rel, string path, Dictionary<string, RemoteNode> remote, CycleStats stats, string why, CancellationToken ct)
     {
@@ -929,9 +956,20 @@ public sealed partial class SyncEngine
         var stem = name[..^ext.Length];
         var conflictName = $"{stem} (conflict {Environment.MachineName} {DateTime.Now:yyyy-MM-dd HHmm}){ext}";
         var conflictRel = PathUtil.Join(PathUtil.ParentOf(rel), conflictName);
-        if (OpenElsewhere(path)) { WarnOnce("open:" + rel, $"'{rel}' is open in another program; the conflict is sorted out once it is closed"); return; }
+        if (OpenElsewhere(path))
+        {
+            // Open in Word, Excel or PowerPoint: the other side's changes are made in the open document when they can be
+            // (see SyncEngine.OpenOffice.cs).
+            if (await MergeIntoOpenAsync(node, rel, path, remote, stats, ct)) return;
+            WarnOnce("open:" + rel, $"'{rel}' is open in another program; the conflict is sorted out once it is closed");
+            return;
+        }
         var (merged, ancestor) = await TryMergeAsync(node, rel, path, remote, stats, ct);
         if (merged) return;
+        // A file programs write, changed on both sides since it was last in sync: no two edits to choose between. One
+        // without history is left to the setting (a first sync, or history forgotten on purpose to get both versions).
+        var programs = WrittenByPrograms(rel) && _state.Entries.TryGetValue(rel, out var known) && known.Kind == EntryKind.File;
+        if ((!_options.ConflictCopies || programs) && await NewerWinsAsync(node, rel, path, remote, stats, why, ct)) return;
         stats.Conflicts++;
         if (Planned("keep both (conflict)", rel, $"{why}; local copy becomes '{conflictName}'")) return;
         var conflictPath = Local(conflictRel);
@@ -952,6 +990,70 @@ public sealed partial class SyncEngine
     }
 
     /// <summary>
+    /// Both sides changed a file and it could not be merged: the version saved last is used on both sides, and the
+    /// other one is kept among the previous versions on this computer first (restored from there like any earlier
+    /// version), so nothing is left in the folder to sort out. False when the older version could not be kept (previous
+    /// versions are off, or the copy failed): then the caller keeps both files instead.
+    /// </summary>
+    private async Task<bool> NewerWinsAsync(RemoteNode node, string rel, string path, Dictionary<string, RemoteNode> remote, CycleStats stats, string why, CancellationToken ct)
+    {
+        if (_options.KeepVersions <= 0) return false;
+        var before = new FileInfo(path);
+        var remoteWins = node.ModifiedUtc > before.LastWriteTimeUtc;
+        var which = remoteWins ? "the other side's" : "this computer's";
+        if (Planned("use the newer version (changed on both sides)", rel, $"{why}; {which} is newer, the older one is kept among the previous versions")) return true;
+
+        if (remoteWins)
+        {
+            try { if (VersionStore.Save(_pair, rel, path, _options) == null) return false; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log.Warn($"[{_pair.Name}] could not keep a copy of {rel} among the previous versions ({ex.Message}); both versions are kept instead");
+                return false;
+            }
+            var down = stats.Downloaded + stats.Online;
+            await DownloadAsync(node, path, stats, $"{why}; the other side's version is newer", ct);
+            if (stats.Downloaded + stats.Online == down) return true; // open in a program: sorted out once it is closed
+        }
+        else
+        {
+            var scratchDir = Path.Combine(AppPaths.DataDir, "merge");
+            Directory.CreateDirectory(scratchDir);
+            var theirsPath = Path.Combine(scratchDir, Guid.NewGuid().ToString("N") + Path.GetExtension(rel));
+            try
+            {
+                await Tracked(SyncActivity.Direction.Down, rel, node.Size, () => _store.DownloadAsync(node, theirsPath, ct));
+                // Saved again meanwhile, or the other side moved on: the next cycle starts over.
+                var now = new FileInfo(path);
+                if (now.Length != before.Length || now.LastWriteTimeUtc != before.LastWriteTimeUtc) { NeedsFollowUp = true; return true; }
+                var current = await _store.RefreshAsync(node, ct);
+                if (current == null || !SameVersion(current, node)) { NeedsFollowUp = true; return true; }
+                if (VersionStore.Save(_pair, rel, theirsPath, _options) == null) return false;
+                NoteUpload(rel, path);
+                var fresh = await Tracked(SyncActivity.Direction.Up, rel, before.Length, () => _store.UploadUpdateAsync(path, current, ct));
+                remote[rel] = fresh;
+                Uploaded(path, fresh.Id);
+                RecordFile(rel, fresh, path);
+                stats.Uploaded++;
+                ChangeTransferred(rel, path, stats);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log.Warn($"[{_pair.Name}] could not keep the other side's {rel} among the previous versions ({ex.Message}); both versions are kept instead");
+                return false;
+            }
+            finally
+            {
+                try { File.Delete(theirsPath); } catch { }
+            }
+        }
+        stats.NewerUsed++;
+        _log.Info($"[{_pair.Name}] newer version used ({why}): {rel} ({which}; the older one is among the previous versions)");
+        Journal("newer used", rel, detail: $"{why}; {which} version is newer and is used, the older one is among the previous versions");
+        return true;
+    }
+
+    /// <summary>
     /// Both sides changed a text file (.md, .txt) since the last sync. When its last synced content is known (kept
     /// here, see <see cref="MergeBase"/>, or still in the remote's version history), the two edits are merged line by
     /// line; the merge is used only when they touch different lines. The merged file replaces both versions, which
@@ -964,18 +1066,9 @@ public sealed partial class SyncEngine
             return (false, null);
         var before = new FileInfo(path);
         if (before.Length > TextMerge.MaxBytes) return (false, null);
-        if (Planned("merge (changed on both sides)", rel, "when the two edits touch different lines; otherwise both are kept")) return (true, null);
+        if (Planned("merge (changed on both sides)", rel, "when the two edits touch different lines; otherwise " + (_options.ConflictCopies ? "both are kept" : "the newer version is used"))) return (true, null);
 
-        var ancestor = MergeBase.Read(_pair, rel, s.Md5);
-        if (ancestor == null)
-        {
-            try
-            {
-                ancestor = await _store.EarlierContentAsync(node, s.Md5, ct);
-                if (ancestor != null && !string.Equals(TextMerge.Md5Hex(ancestor), s.Md5, StringComparison.OrdinalIgnoreCase)) ancestor = null;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException) { _log.Debug($"[{_pair.Name}] {rel}: no earlier version from the remote: {ex.Message}"); }
-        }
+        var ancestor = await FindAncestorAsync(node, rel, s, remote, ct);
         if (ancestor == null)
         {
             _log.Info($"[{_pair.Name}] '{rel}' changed on both sides; its last synced version is unknown, so it cannot be merged");
@@ -994,7 +1087,7 @@ public sealed partial class SyncEngine
             if (outcome?.Bytes == null)
             {
                 _log.Info($"[{_pair.Name}] '{rel}' changed on both sides " +
-                          (outcome == null ? "and is not plain text" : $"in the same place ({outcome.Overlaps} place(s))") + "; both versions are kept");
+                          (outcome == null ? "and is not plain text" : $"in the same place ({outcome.Overlaps} place(s))") + (_options.ConflictCopies || _options.KeepVersions <= 0 ? "; both versions are kept" : "; the newer version is used"));
                 return (false, ancestor);
             }
             // Saved again meanwhile (someone is typing): leave it all for the next cycle.
@@ -1009,6 +1102,7 @@ public sealed partial class SyncEngine
             var tmp = path + ".unisono-merge";
             File.WriteAllBytes(tmp, outcome.Bytes);
             File.Move(tmp, path, overwrite: true);
+            NoteUpload(rel, path);
             var fresh = await Tracked(SyncActivity.Direction.Up, rel, outcome.Bytes.Length, () => _store.UploadUpdateAsync(path, current, ct));
             remote[rel] = fresh;
             Uploaded(path, fresh.Id);
@@ -1398,10 +1492,44 @@ public sealed partial class SyncEngine
         }
     }
 
-    private static bool RemoteUnchanged(RemoteNode node, StateEntry s) =>
-        node.Md5 != null && s.Md5 != null ? string.Equals(node.Md5, s.Md5, StringComparison.OrdinalIgnoreCase)
-        : node.Sha1 != null && s.Sha1 != null ? string.Equals(node.Sha1, s.Sha1, StringComparison.OrdinalIgnoreCase)
-        : node.ModifiedUtc == s.DriveModifiedUtc && node.Size == s.Size;
+    private static bool RemoteUnchanged(RemoteNode node, StateEntry s)
+    {
+        // What this computer itself began to upload, without ever getting the answer (see StateEntry.PendingMd5): the
+        // remote file is that upload, so it is what both sides last agreed on, not a change made elsewhere. Without
+        // this, a file saved again since (a status file written every few minutes) would be in conflict with itself.
+        if (node.Md5 != null && s.PendingMd5 != null && string.Equals(node.Md5, s.PendingMd5, StringComparison.OrdinalIgnoreCase))
+        {
+            s.Md5 = node.Md5; s.Sha1 = node.Sha1; s.Size = node.Size; s.DriveModifiedUtc = node.ModifiedUtc;
+            s.PendingMd5 = null;
+            return true;
+        }
+        return node.Md5 != null && s.Md5 != null ? string.Equals(node.Md5, s.Md5, StringComparison.OrdinalIgnoreCase)
+            : node.Sha1 != null && s.Sha1 != null ? string.Equals(node.Sha1, s.Sha1, StringComparison.OrdinalIgnoreCase)
+            : node.ModifiedUtc == s.DriveModifiedUtc && node.Size == s.Size;
+    }
+
+    /// <summary>Larger files are not hashed a second time just to recognise their upload later.</summary>
+    private const long OwnUploadMaxBytes = 32L << 20;
+
+    /// <summary>
+    /// Call right before a file is uploaded over its remote version: what is about to be sent is noted on the entry and
+    /// in <see cref="PendingUploads"/>, so that the upload is recognised as this computer's own even if its answer never
+    /// arrives or the program is closed before the state is saved (see <see cref="RemoteUnchanged"/>).
+    /// </summary>
+    private void NoteUpload(string rel, string path)
+    {
+        if (DryRun || !_state.Entries.TryGetValue(rel, out var s) || s.Kind != EntryKind.File) return;
+        s.PendingMd5 = null;
+        try
+        {
+            if (new FileInfo(path).Length > OwnUploadMaxBytes) return;
+            var md5 = PathUtil.Md5Of(path);
+            s.PendingMd5 = md5;
+            PendingUploads.Note(_pair, rel, md5);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 
     private static bool LocalUnchanged(LocalItem l, StateEntry s) =>
         l.Dehydrated // online-only: nothing local that could have changed
@@ -1456,7 +1584,9 @@ public sealed partial class SyncEngine
 
     /// <summary>Runs a transfer so the tray can show it (arrows, the file in the tooltip).</summary>
     /// <summary>
-    /// Open in another program (Word, Excel...): an exclusive open fails, or Office's owner file "~$..." sits next to it.
+    /// Open in another program (Word, Excel...): an exclusive open fails, or Office holds its owner file "~$..." next to
+    /// it. An owner file nobody holds was left behind by a crash: it does not keep its document "open" (the document
+    /// would otherwise never sync again), and the exclusive open decides.
     /// An online-only placeholder is never "open": it has no content here to protect.
     /// </summary>
     private static bool OpenElsewhere(string path)
@@ -1466,13 +1596,30 @@ public sealed partial class SyncEngine
             if (!File.Exists(path) || CloudFiles.IsDehydrated(File.GetAttributes(path))) return false;
             var dir = Path.GetDirectoryName(path)!;
             var name = Path.GetFileName(path);
-            if (File.Exists(Path.Combine(dir, "~$" + name)) || (name.Length > 2 && File.Exists(Path.Combine(dir, "~$" + name[2..])))
-                || (name.Length > 1 && File.Exists(Path.Combine(dir, "~$" + name[1..])))) return true;
+            if (OwnerFileHeld(Path.Combine(dir, "~$" + name)) || (name.Length > 2 && OwnerFileHeld(Path.Combine(dir, "~$" + name[2..])))
+                || (name.Length > 1 && OwnerFileHeld(Path.Combine(dir, "~$" + name[1..])))) return true;
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
             return false;
         }
         catch (IOException) { return true; }
         catch (UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>
+    /// Office's owner file exists and Office has it open. One that opens exclusively belongs to no running program
+    /// (Word, Excel or PowerPoint crashed, or the computer was switched off with the document open).
+    /// </summary>
+    private static bool OwnerFileHeld(string owner)
+    {
+        if (!File.Exists(owner)) return false;
+        try
+        {
+            using var fs = new FileStream(owner, FileMode.Open, FileAccess.Read, FileShare.None);
+            return false;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (IOException) { return true; }
+        catch (UnauthorizedAccessException) { return true; }
     }
 
     private async Task<T> Tracked<T>(SyncActivity.Direction dir, string rel, long size, Func<Task<T>> op)

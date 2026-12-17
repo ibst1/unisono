@@ -48,9 +48,11 @@ pair then leaves that subfolder alone locally and remotely, so every file belong
   copy under `versions\<pair>\<path>\` (default 5 copies, 30 days; Settings). The versions folder is the data
   folder's `versions` by default and can be moved anywhere outside the synced folders, e.g. to another drive
   (Settings > Previous versions folder); kept copies move along.
-  Deletions go to the Recycle Bin or the remote trash, conflicts keep both files (notes and text files edited
-  in different places are merged; see *How it syncs*).
-* **Conflicts**: a file changed on both sides that could not be merged shows in the tray (a balloon that opens the
+  Deletions go to the Recycle Bin or the remote trash. A file changed on both sides is merged when it is a note or
+  text file edited in different places; otherwise the version saved last is used and the older one is kept among
+  the previous versions (see *How it syncs*).
+* **Conflicts**: with Settings > *Keep both versions when a file changed on two computers* on, a file changed on
+  both sides that could not be merged shows in the tray (a balloon that opens the
   Conflicts window, and an amber icon until every conflict copy is sorted out) and under **Conflicts...** on the
   Sync pairs tab: compare a copy with the current version line by line, keep one, or merge them. Merging puts both
   edits into the file; lines changed on both sides are written twice between `<<<<<<<` and `>>>>>>>` to sort out
@@ -291,9 +293,28 @@ Rules:
   version history is asked for it. The merged file is used only when the edits touch different lines, with at least
   one unchanged line between them; it replaces both versions, which are kept among the previous versions first.
   Typical case: an app rewrites its own section of a note on one computer while you write below it on the other.
-* Otherwise, when both sides changed a file, both are kept: the local version is renamed
+* Otherwise, when both sides changed a file, the version saved last is used on both sides. The older one is kept
+  among the previous versions on the computer that noticed (Activity > the file > earlier versions) and is restored
+  from there like any earlier version; nothing is left in the folder to sort out. The Activity tab lists these as
+  *newer version used*.
+* With Settings > *Keep both versions when a file changed on two computers* on (or with previous versions turned
+  off, when there is nowhere to keep the older one), both are kept instead: the local version is renamed
   `Name (conflict MACHINE yyyy-MM-dd HHmm).ext` and uploaded, Drive's version takes the
   original name. No conflict markers are ever written into a file on their own.
+* That setting is about the files people edit: documents, notes, source code, tables, and any type Unisono does not
+  know. Of a file programs write (a status, settings or data file such as `.json`, `.ini` or `.xml`, a log, cache
+  or database, a build's `.dll`/`.exe`/`.pdb`, anything inside a `.git` folder) that changed on both sides, the
+  version saved last is always the one used, and the older one goes among the previous versions: two computers
+  that each keep writing the same status file would otherwise leave a conflict copy every time they meet.
+* An upload whose answer never arrives (the network drops, the computer goes to sleep, Unisono is closed) is still
+  recognised as this computer's own the next time: what is about to be sent is noted first (`state\<pair>.pending`
+  until the state is saved), so a file saved again in the meantime is simply uploaded again, not in conflict with
+  itself.
+* A conflict copy in a sync group lies in the hub and in every member: it is counted and listed once, and sorting
+  it out in one place is carried to the others.
+* A note opened from its online-only placeholder gets its merge base when it is downloaded, so edits made right
+  after opening it can be merged with a change from another computer. When the remote file by that name is a new
+  one (the old one moved away, e.g. into a backup folder), the base is also looked for in the old file's history.
 * A file that exists on both sides with no history (first sync of a pre-existing folder)
   is adopted if the content is identical, otherwise treated as a conflict.
 * Two machines syncing the same Drive folder need no coordination; Drive is the hub and
@@ -390,8 +411,50 @@ changes for the chosen time (30 s by default); the sync then carries them over, 
 - Excel is waited for while a cell is being edited, and any app that is busy (a dialog open) is tried again shortly.
   Excel's own Save command is used for workbooks (Workbook.Save from outside empties Excel's undo list), so only the
   active workbook is saved; another waits until it is active. *Excel workbooks too* can be turned off.
-- A document changed on another computer while open here becomes a conflict copy more often than without AutoSave,
-  since the open copy has nearly always changed too: both versions are kept.
+- A document changed on another computer while open here has nearly always changed here too: see the next section
+  for how the two come together.
+
+## New versions in open Office documents
+
+A Word, Excel or PowerPoint file (.docx, .xlsx, .pptx and their macro kinds, up to 30 MB) that is open here when it
+changes on another computer no longer waits until it is closed (Settings > *Bring new versions into open Office
+documents*, on by default; the tray app does this, the command line still waits). Both earlier versions are kept among
+the previous versions first (`SyncEngine.OpenOffice.cs`, `OfficeAutoSave.Live.cs`).
+
+- **Unchanged here** (nothing unsaved, the file still as last synced): the document is closed, the new version put in
+  its place and the document opened again at the same place (Word: the cursor and scroll; Excel: sheet, cell and
+  scroll; PowerPoint: slide). A hidden blank document keeps Word, Excel or PowerPoint from quitting meanwhile if it was
+  their only one. A document with unsaved changes, or a presentation being shown, waits.
+- **Changed on both** (the change here saved first, by AutoSave or by hand): the three versions (last synced, this
+  computer's, the other's) are compared (`OfficeMerge.cs`), and what the other computer changed is made in the open
+  document and saved, then uploaded:
+  - Word: body paragraphs outside tables, as plain text in one formatting each. A new paragraph is a copy of one of the
+    document's own paragraphs that looks the same (a heading of the same kind, a body paragraph), with the new text.
+    One undo step undoes it all.
+  - Excel: cell contents, values and formulas (text is set as text).
+  - PowerPoint: whole slides changed, new or taken out (from the other version, with notes and animations).
+  It is not done, and the file waits as before until it is closed (then the usual conflict handling), when both
+  changed the same paragraph, cell or slide, or the other computer changed something that cannot be made exactly:
+  tables, pictures, fields, comments, tracked changes or mixed formatting in a changed paragraph; styles, headers,
+  footers, list numbering; cell formatting, merged cells, Excel tables, new or renamed sheets; moved slides, masters,
+  layouts or the theme. The log says which. Excel empties its undo list when cells are set from outside.
+- Before anything changes, the open document is checked against the saved file (paragraph texts, sheets, slide ids),
+  and afterwards the result against what was expected; when something does not fit or a change fails, the document
+  is closed without saving and opened again as it was saved, and nothing is uploaded.
+- The comparison needs the last synced version: kept on this computer for Office files up to 30 MB (`base\` in the
+  data folder, like the bases of text files), or taken from Drive's version history. The first start after the update
+  copies those files once; the base of a file goes when the file does.
+
+### Differences of Office files
+
+The comparison also shows what differs between two versions, as for text files: **Differences** in the Conflicts
+window (a conflict copy against the current version) and in Previous versions (a kept version against the file as it
+is now). Word by paragraph (tables by their text), Excel by cell, PowerPoint by slide; changed styles, headers,
+pictures and the like are noted. **Compare in Word** opens Word's own comparison (a new document with the differences
+as tracked changes, formatting and tables included), **Compare in PowerPoint** merges the newer version into the older
+one in PowerPoint's Revisions pane. Both work on copies (`compare\` in the data folder, cleared after a day), so the
+files themselves are never touched; Word or PowerPoint is started if it is not running. Excel has no comparison of its
+own (Microsoft's Spreadsheet Compare is a separate program).
 
 ## Sync groups
 
@@ -409,6 +472,13 @@ Obsidian vaults: *+ Add group* on the Sync groups tab, with a hub and the folder
   one copy goes to the cloud. There, a hub file without history meets the other side's copy by date: the newer wins
   (an old copy from before the group is replaced; one another computer's hub uploaded since is taken), and the other
   is kept among the previous versions or in the remote's file history.
+- A group can leave things alone: *Ignore* in *Edit group* (or `groups ignore`) takes gitignore-style patterns for all
+  the group's folders. They are part of the group and travel in its file, so they apply on every computer and a computer
+  that joins has them before its first sync. With `/*` first, only what the `!/name` lines after it name is kept in step:
+  `/*`, `!/CLAUDE.md`, `!/skills/` keeps the instructions of a `.claude` folder identical on all computers while its
+  sign-in, logs and settings stay where they are. (A `.unisonoignore` with `/*` in the hub would not do: it would also
+  keep the group file from the cloud.) Every computer in such a group needs a Unisono that knows the patterns: an
+  older one ignores them and syncs everything.
 - The hub can be changed (*Make hub* on a folder in *Edit group*, or `groups hub`): the old hub becomes one of the
   folders, every folder pairs up with the new hub afresh (identical files are just linked), and the new hub goes to the
   cloud with its own folder's pair instead of the old one.
@@ -419,8 +489,9 @@ Obsidian vaults: *+ Add group* on the Sync groups tab, with a hub and the folder
   the others, the latest change winning; removing it everywhere removes it there too, and *Remove group* can also do
   it only on this computer. A removed group's folders rejoin their vaults' pairs, and where the other side still has
   an older copy from before, both are kept.
-- From the command line: `UnisonoCli groups` (with the groups to join), `groups create <name> <hub> <member>...`,
-  `groups members <name> <member>...`, `groups hub <name> <newHub>`, `groups join <hub>`, `groups remove <name> [--everywhere]`.
+- From the command line: `UnisonoCli groups` (with the groups to join), `groups create <name> <hub> <member>... [--ignore <pattern>...]`,
+  `groups members <name> <member>...`, `groups ignore <name> [<pattern>... | --none]`, `groups hub <name> <newHub>`,
+  `groups join <hub>`, `groups remove <name> [--everywhere]`.
 
 ## Encrypted pairs (Cryptomator vaults)
 
@@ -479,6 +550,7 @@ powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1                 
 powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1 -Suite folder -OtherFolder \\server\share\tests
 powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1 -Suite groups     # sync groups only (two simulated computers)
 powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1 -Suite autosave   # Office AutoSave (opens Word, Excel, PowerPoint minimized)
+powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1 -Suite liveoffice # new versions into open Word and Excel documents (minimized)
 powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1 -Suite box        # Box (needs the Box app and a signed-in account)
 powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1 -Suite nas -NasServer myid -NasUser me -NasFolder "/home/tests"
 ```

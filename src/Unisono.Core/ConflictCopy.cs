@@ -15,6 +15,15 @@ public static class ConflictCopy
     public static bool IsCopy(string rel) => Name.IsMatch(PathUtil.NameOf(rel));
 
     /// <summary>
+    /// What tells one conflict copy from another across pairs: where it lies, and for a sync group's pair where it lies
+    /// in the group's hub. A group's conflict copy syncs like any file, so it is in the hub and in every member, and
+    /// the hub's copy is also part of the pair the hub lies in: all of them are the one conflict, sorted out in any of
+    /// these places (the sync carries it to the others). Compare ignoring case.
+    /// </summary>
+    public static string KeyOf(SyncPair pair, string rel) =>
+        Path.GetFullPath(Path.Combine(pair.Group != null ? pair.Group.HubFullPath : pair.LocalFullPath, rel.Replace('/', Path.DirectorySeparatorChar)));
+
+    /// <summary>
     /// The original a copy belongs beside, or null when the name is not a copy's. A copy counts as waiting for a
     /// decision only while its original is there: one moved elsewhere (an archive or backup folder keeps its name) or
     /// left alone after the original was deleted has been dealt with.

@@ -19,3 +19,5 @@ client_secret*.json
 /runtimes/
 # Which version each computer runs (written by the tray app next to the exe, synced with the install folder).
 /machines/
+# Reprise backups (Backups\<timestamp>\ next to a changed file): copies, not source. src\Directory.Build.props keeps them out of the build.
+Backups/

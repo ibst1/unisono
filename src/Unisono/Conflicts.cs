@@ -10,12 +10,48 @@ namespace Unisono.App;
 static class Conflicts
 {
     /// <param name="CanMerge">A text copy whose common ancestor with the original was kept on this computer.</param>
+    /// <param name="CanDiff">The differences can be shown: a text file, or a Word, Excel or PowerPoint file (see OfficeMerge.Diff).</param>
+    /// <param name="CompareIn">The program with a comparison of its own ("Word", "PowerPoint"), or null.</param>
     public sealed record Copy(string PairId, string PairName, string Rel, string OriginalRel, string Kind, string Machine, string When,
-        long Size, DateTime Modified, bool OriginalExists, long OriginalSize, DateTime? OriginalModified, bool IsText, bool CanMerge);
+        long Size, DateTime Modified, bool OriginalExists, long OriginalSize, DateTime? OriginalModified, bool IsText, bool CanMerge,
+        bool CanDiff, string? CompareIn);
 
+    /// <summary>Whether the differences of two versions of the file can be shown, and in which program besides.</summary>
+    public static (bool CanDiff, string? CompareIn) Comparable(string file, long size, long otherSize)
+    {
+        if (TextMerge.Eligible(file) && size <= TextMerge.MaxBytes && otherSize <= TextMerge.MaxBytes) return (true, null);
+        if (!OfficeMerge.Handles(file) || size > OfficeMerge.MaxBytes || otherSize > OfficeMerge.MaxBytes) return (false, null);
+        return (true, OfficeMerge.KindOf(file) switch { OfficeKind.Word => "Word", OfficeKind.PowerPoint => "PowerPoint", _ => null });
+    }
+
+    /// <summary>What differs between two versions: line by line for text, by paragraph, cell or slide for Office files.</summary>
+    public static List<TextMerge.DiffLine> DiffFiles(string left, string right, string name)
+    {
+        byte[] Read(string path)
+        {
+            using var fs = PathUtil.OpenShared(path); // it may be open in Word or Excel
+            using var ms = new MemoryStream();
+            fs.CopyTo(ms);
+            return ms.ToArray();
+        }
+        if (OfficeMerge.Handles(name))
+            return OfficeMerge.Diff(Read(left), Read(right), name)
+                   ?? throw new InvalidOperationException("These files could not be read to compare.");
+        return TextMerge.Diff(Read(left), Read(right))
+               ?? throw new InvalidOperationException("These files are not plain text, or too different to compare line by line.");
+    }
+
+    /// <summary>The copy and the original it is a copy of, full paths.</summary>
+    public static (string Copy, string Original) PathsOf(SyncPair pair, string copyRel) => Paths(pair, copyRel);
+
+    /// <remarks>
+    /// A sync group's conflict copy lies in the hub and in every member, and the hub's copy also in the pair the hub is
+    /// part of: one conflict, listed once (<see cref="ConflictCopy.KeyOf"/>). Of its copies the one that can be merged
+    /// here is listed, otherwise an ordinary pair's before a group's; sorting it out there is carried to the others.
+    /// </remarks>
     public static List<Copy> Find(IEnumerable<SyncPair> pairs)
     {
-        var found = new List<Copy>();
+        var found = new List<(string Key, bool InGroup, Copy Copy)>();
         foreach (var pair in pairs.Where(p => p.LocalPath.Length > 0 && Directory.Exists(p.LocalFullPath)))
         {
             var root = pair.LocalFullPath.TrimEnd('\\');
@@ -32,13 +68,16 @@ static class Conflicts
                 if (!orig.Exists) continue; // archived elsewhere or the original deleted: nothing left to decide (ConflictCopy.OriginalOf)
                 var rel = Rel(root, file);
                 var isText = TextMerge.Eligible(file) && info.Length <= TextMerge.MaxBytes && (!orig.Exists || orig.Length <= TextMerge.MaxBytes);
-                found.Add(new Copy(pair.Id, pair.Name, rel, Rel(root, original), m.Groups["kind"].Value.ToLowerInvariant(),
+                var (canDiff, compareIn) = Comparable(file, info.Length, orig.Length);
+                found.Add((ConflictCopy.KeyOf(pair, rel), pair.Group != null, new Copy(pair.Id, pair.Name, rel, Rel(root, original), m.Groups["kind"].Value.ToLowerInvariant(),
                     m.Groups["machine"].Value, m.Groups["when"].Value, info.Length, info.LastWriteTime,
                     orig.Exists, orig.Exists ? orig.Length : 0, orig.Exists ? orig.LastWriteTime : null,
-                    isText, isText && orig.Exists && MergeBase.Ancestor(pair, rel) != null));
+                    isText, isText && orig.Exists && MergeBase.Ancestor(pair, rel) != null, canDiff, compareIn)));
             }
         }
-        return found.OrderByDescending(c => c.When).ToList();
+        return found.GroupBy(f => f.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(f => f.Copy.CanMerge).ThenBy(f => f.InGroup).First().Copy)
+            .OrderByDescending(c => c.When).ToList();
     }
 
     private static string Rel(string root, string full) => full[(root.Length + 1)..].Replace('\\', '/');
@@ -53,13 +92,13 @@ static class Conflicts
         return (copy, Path.Combine(Path.GetDirectoryName(copy)!, m.Groups["stem"].Value + m.Groups["ext"].Value));
     }
 
-    /// <summary>What the copy has that the current version does not ('-') and the other way round ('+'), line by line.</summary>
+    /// <summary>What the copy has that the current version does not ('-') and the other way round ('+'), line by line
+    /// (for Word, Excel and PowerPoint files by paragraph, cell or slide).</summary>
     public static List<TextMerge.DiffLine> Diff(SyncPair pair, string copyRel)
     {
         var (copy, original) = Paths(pair, copyRel);
         if (!File.Exists(original)) throw new InvalidOperationException("The original is gone; only the copy is left.");
-        return TextMerge.Diff(File.ReadAllBytes(copy), File.ReadAllBytes(original))
-               ?? throw new InvalidOperationException("These files are not plain text, or too different to compare line by line.");
+        return DiffFiles(copy, original, copy);
     }
 
     /// <summary>

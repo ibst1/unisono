@@ -13,7 +13,8 @@ using File = Google.Apis.Drive.v3.Data.File;
 //   unisono ls [drive/path] | pull <drive/path> <localDir> | changes <token> | drive-info <fileId>   Drive helpers
 //   unisono config | version
 //   unisono frequent-kind <relative/path>...         how a file's frequent changes are judged (Edited = never asked)
-//   unisono groups [create <name> <hub> <member>... | members <name> <member>... | hub <name> <hub> | join <hub> | remove <name> [--everywhere]]
+//   unisono groups [create <name> <hub> <member>... [--ignore <pattern>...] | members <name> <member>... | hub <name> <hub> | join <hub> | remove <name> [--everywhere]]
+//   unisono groups ignore <name> [<pattern>... | --none]   what the group's folders leave alone (shown without patterns)
 
 var asm = Assembly.GetExecutingAssembly();
 var version = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "?";
@@ -144,10 +145,15 @@ try
             var sub = args.Length > 1 ? args[1].ToLowerInvariant() : "list";
             if (sub == "create" && args.Length >= 5)
             {
+                // Everything after --ignore is a pattern that all the group's folders leave alone.
+                var cut = Array.IndexOf(args, "--ignore");
+                var folders = cut < 0 ? args : args[..cut];
+                if (folders.Length < 5) { Usage(); return 2; }
                 var g = new SyncGroup
                 {
                     Name = args[2], Hub = SyncPair.Portable(SyncGroups.Full(args[3])),
-                    Members = args.Skip(4).Select(m => SyncPair.Portable(SyncGroups.Full(m))).ToList(),
+                    Members = folders.Skip(4).Select(m => SyncPair.Portable(SyncGroups.Full(m))).ToList(),
+                    IgnorePatterns = cut < 0 ? new() : args[(cut + 1)..].Where(x => x.Trim().Length > 0).ToList(),
                 };
                 if (SyncGroups.Problem(config, g) is { } problem) { Console.Error.WriteLine(problem); return 1; }
                 foreach (var m in g.Members) Directory.CreateDirectory(SyncGroups.Full(m));
@@ -180,6 +186,24 @@ try
                 config.Save();
                 return 0;
             }
+            if (sub == "ignore" && args.Length >= 3)
+            {
+                // What all the group's folders leave alone: shown without patterns, replaced by those given, emptied by --none.
+                var old = config.Groups.FirstOrDefault(x => x.Name.Equals(args[2], StringComparison.OrdinalIgnoreCase) || x.Id == args[2]);
+                if (old == null) { Console.Error.WriteLine($"no group '{args[2]}'"); return 1; }
+                if (args.Length == 3)
+                {
+                    foreach (var p in old.IgnorePatterns) Console.WriteLine(p);
+                    if (old.IgnorePatterns.Count == 0) Console.WriteLine("(no ignore patterns)");
+                    return 0;
+                }
+                var g = SyncGroups.Copy(old);
+                g.IgnorePatterns = args[3] == "--none" ? new() : args.Skip(3).Where(x => x.Trim().Length > 0).ToList();
+                SyncGroups.Apply(config, g, log);
+                config.Save();
+                Console.WriteLine($"group '{g.Name}': {(g.IgnorePatterns.Count == 0 ? "no ignore patterns" : "ignores " + string.Join("  ", g.IgnorePatterns))}");
+                return 0;
+            }
             if (sub == "join" && args.Length >= 3)
             {
                 SyncGroups.Join(config, args[2].Length == 32 && !args[2].Contains('\\') ? args[2] : SyncGroups.Full(args[2]), log);
@@ -201,6 +225,7 @@ try
             {
                 Console.WriteLine($"{g.Name}  hub {g.HubFullPath}");
                 foreach (var m in g.Members) Console.WriteLine($"  {SyncGroups.Full(m)}{(Directory.Exists(SyncGroups.Full(m)) ? "" : "  (not on this computer)")}");
+                if (g.IgnorePatterns.Count > 0) Console.WriteLine($"  ignores: {string.Join("  ", g.IgnorePatterns)}");
             }
             foreach (var o in offers)
             {
@@ -655,7 +680,8 @@ static void Usage()
     Console.WriteLine("  UnisonoCli box app <client id>       store your Box app (the secret is asked for)   |   box login   |   box accounts");
     Console.WriteLine("  UnisonoCli box ls [path] [login]     |   box logout <login>   |   init <box/path> <localDir> --box [login] [--create]");
     Console.WriteLine("  UnisonoCli groups                    sync groups, and groups found in synced folders that this computer can join");
-    Console.WriteLine("  UnisonoCli groups create <name> <hubDir> <memberDir>...   |   groups members <name> <memberDir>...   |   groups hub <name> <newHubDir>");
+    Console.WriteLine("  UnisonoCli groups create <name> <hubDir> <memberDir>... [--ignore <pattern>...]   |   groups members <name> <memberDir>...   |   groups hub <name> <newHubDir>");
+    Console.WriteLine("  UnisonoCli groups ignore <name> [<pattern>... | --none]   what the group's folders leave alone, e.g. \"/*\" \"!/CLAUDE.md\" (only that file is kept in step)");
     Console.WriteLine("  UnisonoCli groups join <hubDir>   |   groups remove <name> [--everywhere]");
 }
 

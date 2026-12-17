@@ -21,6 +21,9 @@
     ui      starts the window on a scratch config and checks that every part of the page renders without errors
     autosave  starts the window with Office AutoSave on, edits documents in Word, Excel and PowerPoint (opened
               minimized) and checks that those in the synced folder are saved and synced, and others are not
+    liveoffice  starts the window, keeps a Word document and an Excel workbook open in the synced folder and changes
+              them on the other side: unchanged here, the open document is opened again with the new version; changed
+              on both, the other side's change is made in the open document and the merged file reaches the other side
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\Test-Unisono.ps1
@@ -130,12 +133,44 @@ function Test-Core([hashtable]$pair, [string]$label) {
     Check "$label change travels back" { (Text $a "hello.txt") -eq "hello from B" }
     Check "$label the replaced file was kept as a version" { @(Get-ChildItem "$($a.Data)\versions" -Recurse -File -ErrorAction SilentlyContinue).Count -ge 1 }
 
-    Section "${label}: conflict"
-    Put $a "hello.txt" "edit on A"; Put $b "hello.txt" "edit on B"
-    $null = Sync $a; Start-Sleep 3; $null = Sync $b; Start-Sleep 3; $null = Sync $a
+    Section "${label}: a file changed on both sides (the newer version is used)"
+    # B saves last, so B's version is the one both computers end up with; A's goes among the previous versions.
+    Put $a "hello.txt" "edit on A"; Start-Sleep 2; Put $b "hello.txt" "edit on B"
+    Start-Sleep 3 # past the moment a file counts as still being saved
+    $outNewer = @(Sync $a); Start-Sleep 3; $outNewer += Sync $b; Start-Sleep 3; $outNewer += Sync $a
     # Drive's change feed can take longer than the pauses above: give it a few more rounds before judging.
+    $outNewer += Settle { (Text $a "hello.txt") -eq "edit on B" -and (Text $b "hello.txt") -eq "edit on B" } @($b, $a)
+    $keptVersion = { param($c, $text) @(Get-ChildItem -LiteralPath ("\\?\" + "$($c.Data)\versions") -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -eq "hello.txt" -and (Get-Content -LiteralPath $_.FullName -Raw).Trim() -eq $text }).Count -ge 1 }
+    Check "$label the version saved last is used on both computers" { (Text $a "hello.txt") -eq "edit on B" -and (Text $b "hello.txt") -eq "edit on B" }
+    Check "$label ... without a conflict copy" { @(Get-ChildItem $a.Local, $b.Local -Filter "hello (conflict*" -File).Count -eq 0 }
+    Check "$label ... the older version is kept among the previous versions" { (& $keptVersion $a "edit on A") -or (& $keptVersion $b "edit on A") }
+    Check "$label ... and it is logged" { ($outNewer -join "`n") -match "newer version used \(changed on both sides\)" }
+
+    Section "${label}: a file changed on both sides, with 'keep both versions' on"
+    foreach ($c in $a, $b) {
+        $cfg = Get-Content "$($c.Data)\config.json" -Raw | ConvertFrom-Json
+        $cfg.Options | Add-Member ConflictCopies $true -Force
+        $cfg | ConvertTo-Json -Depth 6 | Set-Content "$($c.Data)\config.json" -Encoding UTF8
+    }
+    Put $a "hello.txt" "second edit on A"; Put $b "hello.txt" "second edit on B"
+    Start-Sleep 3
+    $null = Sync $a; Start-Sleep 3; $null = Sync $b; Start-Sleep 3; $null = Sync $a
     $null = Settle { @(Get-ChildItem $a.Local -Filter "hello (conflict*" -File).Count -ge 1 } @($b, $a)
     Check "$label both edits survive as a conflict copy" { @(Get-ChildItem $a.Local -Filter "hello (conflict*" -File).Count -ge 1 }
+
+    Section "${label}: a file programs write, changed on both sides ('keep both versions' still on)"
+    # A status file each computer keeps writing has no two edits to choose between: the one saved last is used.
+    Put $a "status\state.json" '{"by":"nobody"}'
+    $null = Both $a $b
+    $null = Settle { (Has $b "status\state.json") } @($b)
+    Put $a "status\state.json" '{"by":"A"}'; Start-Sleep 2; Put $b "status\state.json" '{"by":"B"}'
+    Start-Sleep 3
+    $outState = @(Sync $a); Start-Sleep 3; $outState += Sync $b; Start-Sleep 3; $outState += Sync $a
+    $outState += Settle { (Text $a "status\state.json") -eq '{"by":"B"}' -and (Text $b "status\state.json") -eq '{"by":"B"}' } @($b, $a)
+    Check "$label the status file saved last is used on both computers" { (Text $a "status\state.json") -eq '{"by":"B"}' -and (Text $b "status\state.json") -eq '{"by":"B"}' }
+    Check "$label ... without a conflict copy, although both versions are kept of other files" { @(Get-ChildItem "$($a.Local)\status", "$($b.Local)\status" -Filter "state (conflict*" -File).Count -eq 0 }
+    Check "$label ... and it is logged" { ($outState -join "`n") -match "newer version used \(changed on both sides\): status/state.json" }
 
     Section "${label}: notes changed on both sides are merged"
     $lines = 1..6 | ForEach-Object { "line $_" }
@@ -161,6 +196,7 @@ function Test-Core([hashtable]$pair, [string]$label) {
     Start-Sleep 3
     $null = Sync $a; Start-Sleep 3; $null = Sync $b; Start-Sleep 3; $null = Sync $a
     $null = Settle { @(Get-ChildItem $a.Local, $b.Local -Filter "note (conflict*" -File).Count -ge 1 } @($b, $a)
+    # ('keep both versions' is still on from the section above)
     Check "$label edits of the same line are kept as a conflict copy" { @(Get-ChildItem $a.Local, $b.Local -Filter "note (conflict*" -File).Count -ge 1 }
 
     Section "${label}: renames and moves"
@@ -489,6 +525,35 @@ function Test-Groups {
     $kept = { param($c) @(Get-ChildItem "$($c.Home)\M\.obsidian" -Filter "hotkeys*.json" | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() -eq "after the move" }).Count -ge 1 }
     Check "groups ... and nothing is lost" { (& $kept $a) -and (& $kept $b) }
 
+    Section "groups: ignore patterns of the group (only some items of a folder are kept in step)"
+    # A settings folder that also holds a sign-in and logs: the group keeps only its instruction file and skills in step.
+    $cloud2 = New-TestDir "$work\grp-cloud2"
+    $c = GroupComputer "grp-C" $cloud2
+    New-TestDir "$($c.Home)\W\shared" | Out-Null
+    Put $c "M\cfg\CLAUDE.md" "rules"; Put $c "M\cfg\skills\s\SKILL.md" "skill"; Put $c "M\cfg\secret.json" "C secret"; Put $c "M\cfg\logs\a.log" "log"
+    $out = Groups $c @("create", "Shared", "$($c.Home)\W\shared", "$($c.Home)\M\cfg", "--ignore", "/*", "!/CLAUDE.md", "!/skills/")
+    Check "groups a group is created with ignore patterns, which its file holds" { $out -match "1 folder" -and (Get-Content "$($c.Home)\W\shared\.unisono-group.json" -Raw) -match '"!/CLAUDE.md"' }
+    $null = GSync $c; $null = GSync $c
+    Check "groups what the patterns name reaches the hub" { (Text $c "W\shared\CLAUDE.md") -eq "rules" -and (Text $c "W\shared\skills\s\SKILL.md") -eq "skill" }
+    Check "groups ... and nothing else does" { -not (Has $c "W\shared\secret.json") -and -not (Has $c "W\shared\logs") }
+    Check "groups the hub's own pair still takes the group file to the cloud, and nothing that is ignored" {
+        (Test-Path "$cloud2\W\shared\.unisono-group.json") -and (Test-Path "$cloud2\W\shared\CLAUDE.md") -and
+        @(Get-ChildItem $cloud2 -Recurse -File | Where-Object { $_.Name -in "secret.json", "a.log" }).Count -eq 0 }
+    $d = GroupComputer "grp-D" $cloud2
+    $null = GSync $d # the hub arrives with its vault; the folder to join with gets its files after that, as one outside every pair has them
+    Put $d "M\cfg\secret.json" "D secret"; Put $d "M\cfg\CLAUDE.md" "D's own"
+    $null = Groups $d @("join", "$($d.Home)\W\shared")
+    $null = GSync $d; $null = GSync $d; $null = GSync $c; $null = GSync $c
+    Check "groups a computer that joins has the patterns before its first sync: its other files stay where they are" {
+        (Text $d "M\cfg\CLAUDE.md") -eq "rules" -and (Text $d "M\cfg\secret.json") -eq "D secret" -and -not (Has $d "W\shared\secret.json") -and
+        (Text $c "M\cfg\secret.json") -eq "C secret" -and @(Get-ChildItem $cloud2 -Recurse -File | Where-Object Name -eq "secret.json").Count -eq 0 }
+    Check "groups ... and shows them" { (Groups $d @("ignore", "Shared")) -match "(?m)^/\*$" }
+    $null = Groups $c @("ignore", "Shared", "/*", "!/CLAUDE.md")
+    $null = GSync $c; $null = GSync $d; $null = Groups $d @()
+    Check "groups patterns changed on one computer are changed on the other" { @(@(GroupsOf $d)[0].IgnorePatterns).Count -eq 2 }
+    Put $d "M\cfg\skills\s\SKILL.md" "changed on D"; $null = GSync $d; $null = GSync $d
+    Check "groups ... and what they now leave out is no longer kept in step" { (Text $d "W\shared\skills\s\SKILL.md") -eq "skill" }
+
     Section "groups: a pair whose folder was deleted"
     $go = New-TestDir "$work\gone-other"
     $g = Computer "folder-G" @{ Kind = "Folder"; RemotePath = $go }
@@ -576,6 +641,90 @@ $errs | Set-Content "$results.errors"
         if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
         if ($leftOver) { Start-Sleep 8; Write-Host "        after Unisono stopped: $((@(& $ours) | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ')" -ForegroundColor DarkGray }
         # Last resort, only for the Office processes this test started.
+        & $ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# ------------------------------------------------------------------ open Office documents
+# The window app on a scratch config (it reaches Office; the command line does not), a Word document and an Excel
+# workbook open in the pair's folder, and the other side's copies changed by a second Word and Excel.
+function Test-LiveOffice {
+    Section "liveoffice: new versions come into open Office documents"
+    $other = New-TestDir "$work\lo-other"
+    $c = Computer "lo" @{ Kind = "Folder"; RemotePath = $other }
+    Use-Data $c.Data
+    $p = Start-Process $app -ArgumentList "--tray" -PassThru
+    $officeBefore = @(Get-Process WINWORD, EXCEL -ErrorAction SilentlyContinue | ForEach-Object Id)
+    $ours = { @(Get-CimInstance Win32_Process -Filter "Name='WINWORD.EXE' or Name='EXCEL.EXE'" |
+        Where-Object { $officeBefore -notcontains $_.ProcessId -and $_.CommandLine -match '/automation' }) }
+    $results = "$work\lo-results.json"
+    $script = @'
+param($synced, $other, $results)
+$r = @{}
+function WaitFor([scriptblock]$cond, [int]$seconds = 90) {
+    for ($i = 0; $i -lt $seconds; $i++) { try { if (& $cond) { return $true } } catch { }; Start-Sleep 1 }
+    return $false
+}
+function OpenDoc($app, $path) { foreach ($x in @($app.Documents)) { if ($x.FullName -eq $path) { return $x } }; $null }
+function Para($doc, $n) { $doc.Paragraphs.Item($n).Range.Text.TrimEnd("`r") }
+function SetPara($doc, $n, $text) { $rg = $doc.Paragraphs.Item($n).Range; $null = $rg.MoveEnd(1, -1); $rg.Text = $text }
+$errs = @()
+try {
+    # Word: this computer's window, and a second Word for the other side.
+    $word = New-Object -ComObject Word.Application; $word.Visible = $true; $word.WindowState = 2
+    $there = New-Object -ComObject Word.Application; $there.Visible = $false
+    $path = "$synced\live.docx"
+    $d = $word.Documents.Add(); $null = $d.Content.InsertAfter("first`rsecond`rthird"); $d.SaveAs2($path)
+    $r.wordSynced = WaitFor { Test-Path "$other\live.docx" } 60
+    Start-Sleep 6
+    # 1. Unchanged here: the other side changes paragraph 3.
+    $o = $there.Documents.Open("$other\live.docx"); SetPara $o 3 "third from the other side"; $o.Save(); $o.Close([ref]0)
+    $r.wordReopened = WaitFor { $x = OpenDoc $word $path; $x -and (Para $x 3) -eq "third from the other side" }
+    Start-Sleep 6
+    # 2. Changed on both: paragraph 2 there, then at once paragraph 1 here (before the other side is next looked at).
+    $d = OpenDoc $word $path
+    $o = $there.Documents.Open("$other\live.docx"); SetPara $o 2 "second from the other side"; $o.Save(); $o.Close([ref]0)
+    SetPara $d 1 "first from here"; $d.Save()
+    $r.wordMerged = WaitFor { $x = OpenDoc $word $path; $x -and (Para $x 2) -eq "second from the other side" -and (Para $x 1) -eq "first from here" }
+    $r.wordStillOpen = [bool](OpenDoc $word $path)
+
+    # Excel: the same, cell by cell (a second Excel, since one Excel cannot open two workbooks of the same name).
+    $xl = New-Object -ComObject Excel.Application; $xl.Visible = $true; $xl.WindowState = -4140
+    $xl2 = New-Object -ComObject Excel.Application; $xl2.Visible = $false; $xl2.DisplayAlerts = $false
+    $book = "$synced\live.xlsx"
+    $wb = $xl.Workbooks.Add(); $ws = $wb.Worksheets.Item(1); $ws.Range("A1").Value2 = "a"; $ws.Range("B1").Value2 = 1; $wb.SaveAs($book, 51)
+    $r.excelSynced = WaitFor { Test-Path "$other\live.xlsx" } 60
+    Start-Sleep 6
+    $o = $xl2.Workbooks.Open("$other\live.xlsx"); $o.Worksheets.Item(1).Range("B1").Value2 = 2; $o.Save(); $o.Close($false)
+    $ws.Range("A1").Value2 = "a from here"; $wb.Save()
+    $r.excelMerged = WaitFor { $w = @($xl.Workbooks) | Where-Object { $_.FullName -eq $book } | Select-Object -First 1
+        $w -and $w.Worksheets.Item(1).Range("B1").Value2 -eq 2 -and $w.Worksheets.Item(1).Range("A1").Value2 -eq "a from here" }
+}
+catch { $errs += "$_" }
+$r | ConvertTo-Json | Set-Content $results
+foreach ($x in @($word, $there)) { if ($x) { try { foreach ($doc in @($x.Documents)) { $doc.Close([ref]0) }; $x.Quit([ref]0) } catch { $errs += "word: $_" } } }
+foreach ($x in @($xl, $xl2)) { if ($x) { try { $x.DisplayAlerts = $false; foreach ($w in @($x.Workbooks)) { $w.Close($false) }; $x.Quit() } catch { $errs += "excel: $_" } } }
+$errs | Set-Content "$results.errors"
+'@
+    Set-Content "$work\lo-office.ps1" $script
+    try {
+        Start-Process powershell -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$work\lo-office.ps1`"", "`"$($c.Local)`"", "`"$other`"", "`"$results`"" -Wait -WindowStyle Hidden
+        $r = Get-Content $results -Raw | ConvertFrom-Json
+        $errs = Get-Content "$results.errors" -ErrorAction SilentlyContinue
+        if ($errs) { Write-Host "        $($errs -join '; ')" -ForegroundColor DarkGray }
+        Check "liveoffice the Word document reaches the other side" { $r.wordSynced }
+        Check "liveoffice unchanged here: the open document is opened again with the other side's version" { $r.wordReopened }
+        Check "liveoffice changed on both: the other side's paragraph is made in the open document, this computer's kept" { $r.wordMerged }
+        Check "liveoffice ... and the document stays open" { $r.wordStillOpen }
+        for ($i = 0; $i -lt 30 -and -not ((DocText "$other\live.docx") -match "first from here"); $i++) { Start-Sleep 1 }
+        Check "liveoffice ... and the merged document reaches the other side" { (DocText "$other\live.docx") -match "first from here" -and (DocText "$other\live.docx") -match "second from the other side" }
+        Check "liveoffice no conflict copy" { @(Get-ChildItem $c.Local, $other -Filter "*(conflict*" -File).Count -eq 0 }
+        Check "liveoffice the workbook reaches the other side" { $r.excelSynced }
+        Check "liveoffice changed on both: the other side's cell is set in the open workbook, this computer's kept" { $r.excelMerged }
+        Check "liveoffice it is logged" { (Get-Content "$($c.Data)\log\*.log" -Raw) -match "merged into the open document" }
+    }
+    finally {
+        if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
         & $ours | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 }
@@ -780,6 +929,7 @@ if ($Suite -contains "ondemand") {
 }
 if ($Suite -contains "ui") { Test-Ui }
 if ($Suite -contains "autosave") { Test-AutoSave }
+if ($Suite -contains "liveoffice") { Test-LiveOffice }
 
 if (-not $KeepFiles) { Wipe $work }
 Write-Host ""

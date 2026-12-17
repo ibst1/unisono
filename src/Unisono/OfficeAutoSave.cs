@@ -15,8 +15,10 @@ namespace Unisono.App;
 /// to it is kept between rounds, so closing it is never held up. A busy app (Excel while a cell is being edited, a
 /// dialog open) refuses the call; the document is simply tried again in the next round. A Word document with comments
 /// is saved without Word's privacy question about them (<see cref="SaveWord"/>).
+/// The same thread serves the sync engines' calls about open documents (<see cref="IOpenDocuments"/>, in
+/// OfficeAutoSave.Live.cs): they are queued and run between rounds, whether AutoSave is on or not.
 /// </summary>
-sealed class OfficeAutoSave : IDisposable
+sealed partial class OfficeAutoSave : IDisposable, IOpenDocuments
 {
     private readonly Log _log;
     private readonly Func<Config> _config;
@@ -46,23 +48,36 @@ sealed class OfficeAutoSave : IDisposable
 
     private void Loop()
     {
-        while (!_stop.WaitOne(Round))
+        var handles = new WaitHandle[] { _stop, _jobSignal };
+        var nextRound = DateTime.UtcNow + Round;
+        while (true)
         {
+            var wait = nextRound - DateTime.UtcNow;
+            var which = WaitHandle.WaitAny(handles, wait > TimeSpan.Zero ? wait : TimeSpan.Zero);
+            if (which == 0) break;
+            if (which == 1) { RunJobs(); continue; }
+            nextRound = DateTime.UtcNow + Round;
             var options = _config().Options;
             if (!options.AutoSaveOffice) { _dirtySince.Clear(); continue; }
             try { RunRound(options); }
             catch (Exception ex) { _log.Debug("office autosave: " + ex.Message); }
-            finally
-            {
-                // Office's objects reached in this round are let go now: a reference kept would keep a closed Office running
-                // (for minutes even after Unisono ends: that is how long Windows takes to notice). They belong to this STA
-                // thread, so the finalizer cannot release them by itself; this thread does, here.
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                Marshal.CleanupUnusedObjectsInCurrentContext();
-                GC.Collect();
-            }
+            finally { LetGoOfOffice(); }
         }
+        // Calls still waiting get no Office any more.
+        while (_jobs.TryDequeue(out var job)) job(false);
+    }
+
+    /// <summary>
+    /// Office's objects reached in a round or a call are let go now: a reference kept would keep a closed Office running
+    /// (for minutes even after Unisono ends: that is how long Windows takes to notice). They belong to this STA thread, so
+    /// the finalizer cannot release them by itself; this thread does, here.
+    /// </summary>
+    private static void LetGoOfOffice()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        Marshal.CleanupUnusedObjectsInCurrentContext();
+        GC.Collect();
     }
 
     private void RunRound(AppOptions options)

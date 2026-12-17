@@ -27,6 +27,14 @@ public sealed class SyncGroup
     /// <summary>Shared by all the group's pairs: files that may change very often, suggestions answered with "keep syncing".</summary>
     public List<string> FrequentOk { get; set; } = new();
     public List<string> SuggestOk { get; set; } = new();
+    /// <summary>
+    /// What the group leaves alone in all its folders, on every computer: gitignore-style patterns, as in a pair's Ignore
+    /// field. They are part of the definition and travel in the group file, so a computer that joins has them before its
+    /// first sync, and they apply to the group's pairs only: the hub's own pair still takes the group file to the cloud,
+    /// which a "/*" in a .unisonoignore in the hub would stop. With "/*" first, only what the "!/name" lines after it
+    /// name is kept in step (e.g. the instruction files of a settings folder that also holds sign-ins and logs).
+    /// </summary>
+    public List<string> IgnorePatterns { get; set; } = new();
     public int PollSeconds { get; set; } = 30;
     /// <summary>When the definition last changed (UTC), on whichever computer: of several differing group files the latest wins.</summary>
     public DateTime Changed { get; set; }
@@ -49,6 +57,7 @@ public sealed class GroupFile
     public List<string> Members { get; set; } = new();
     public List<string> FrequentOk { get; set; } = new();
     public List<string> SuggestOk { get; set; } = new();
+    public List<string> IgnorePatterns { get; set; } = new();
     public int PollSeconds { get; set; } = 30;
     public DateTime Changed { get; set; }
     /// <summary>The group was removed on all computers; those that still have it remove it too.</summary>
@@ -79,8 +88,9 @@ public static class SyncGroups
         RemotePath = g.Hub,
         LocalPath = member,
         Direction = SyncDirection.TwoWay,
-        // Unisono writes the group file into every folder itself; synced between them, two computers' copies could meet.
-        IgnorePatterns = new() { "/" + FileName },
+        // The group's own patterns, then the group file: Unisono writes that into every folder itself (synced between
+        // them, two computers' copies could meet), and coming last no "!" pattern of the group's can bring it back.
+        IgnorePatterns = g.IgnorePatterns.Append("/" + FileName).ToList(),
         FrequentOk = g.FrequentOk,
         SuggestOk = g.SuggestOk,
         PollSeconds = g.PollSeconds,
@@ -183,7 +193,7 @@ public static class SyncGroups
     public static SyncGroup Copy(SyncGroup g) => new()
     {
         Id = g.Id, Name = g.Name, Hub = g.Hub, Members = g.Members.ToList(), FrequentOk = g.FrequentOk.ToList(),
-        SuggestOk = g.SuggestOk.ToList(), PollSeconds = g.PollSeconds, Changed = g.Changed,
+        SuggestOk = g.SuggestOk.ToList(), IgnorePatterns = g.IgnorePatterns.ToList(), PollSeconds = g.PollSeconds, Changed = g.Changed,
     };
 
     /// <summary>Ends the group here: its pairs go, with their history. Everywhere: the group files say so, and other computers follow.</summary>
@@ -214,13 +224,15 @@ public static class SyncGroups
     public static GroupFile ToFile(SyncGroup g) => new()
     {
         Id = g.Id, Name = g.Name, Hub = SyncPair.Portable(g.HubFullPath), Members = g.Members.Select(m => SyncPair.Portable(Full(m))).ToList(),
-        FrequentOk = g.FrequentOk.ToList(), SuggestOk = g.SuggestOk.ToList(), PollSeconds = g.PollSeconds, Changed = g.Changed,
+        FrequentOk = g.FrequentOk.ToList(), SuggestOk = g.SuggestOk.ToList(), IgnorePatterns = g.IgnorePatterns.ToList(),
+        PollSeconds = g.PollSeconds, Changed = g.Changed,
     };
 
     public static SyncGroup FromFile(GroupFile f) => new()
     {
         Id = f.Id, Name = f.Name, Hub = f.Hub, Members = f.Members.ToList(),
-        FrequentOk = f.FrequentOk.ToList(), SuggestOk = f.SuggestOk.ToList(), PollSeconds = f.PollSeconds, Changed = f.Changed,
+        FrequentOk = f.FrequentOk.ToList(), SuggestOk = f.SuggestOk.ToList(), IgnorePatterns = f.IgnorePatterns.ToList(),
+        PollSeconds = f.PollSeconds, Changed = f.Changed,
     };
 
     public static GroupFile? ReadFile(string folder)
@@ -251,7 +263,7 @@ public static class SyncGroups
     }
 
     private static string Content(GroupFile f) =>
-        JsonSerializer.Serialize(new { f.Id, f.Name, Hub = Full(f.Hub).ToLowerInvariant(), Members = f.Members.Select(m => Full(m).ToLowerInvariant()), f.FrequentOk, f.SuggestOk, f.PollSeconds, f.Removed });
+        JsonSerializer.Serialize(new { f.Id, f.Name, Hub = Full(f.Hub).ToLowerInvariant(), Members = f.Members.Select(m => Full(m).ToLowerInvariant()), f.FrequentOk, f.SuggestOk, f.IgnorePatterns, f.PollSeconds, f.Removed });
 
     internal static string ContentOf(SyncGroup g) => Content(ToFile(g));
 
